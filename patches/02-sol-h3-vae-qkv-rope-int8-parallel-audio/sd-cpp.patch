@@ -1,0 +1,837 @@
+diff --git a/src/api/templates/video_h3.dgl b/src/api/templates/video_h3.dgl
+index db9a360..639af15 100644
+--- a/src/api/templates/video_h3.dgl
++++ b/src/api/templates/video_h3.dgl
+@@ -60,11 +60,14 @@ fn main({{inputs}}) {
+     latent = sample(start, sigmas, predict = guided, method = method, rng = sampler_rng, eta = eta{{sample_options}})
+ {% if flags.hires %}
+ {% include "video_hires" %}
++{% endif %}
++{% if flags.decode_audio %}
++    sound_latent = unpack_audio({{result_latent}}, channels = tensor::shape(video_base)[3], audio_shape = {{output_audio_shape}}, audio_scale = audio_scale)
++    audio_vae_prefetch(audio_vae, sound_latent)
+ {% endif %}
+     video_latent = {{result_latent}}[:, :, :{{output_video_frames}}, :tensor::shape(video_base)[3]]
+     output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent){{vae_run_options}})
+ {% if flags.decode_audio %}
+-    sound_latent = unpack_audio({{result_latent}}, channels = tensor::shape(video_base)[3], audio_shape = {{output_audio_shape}}, audio_scale = audio_scale)
+     decoded_audio = audio_vae_decode(audio_vae, sound_latent)
+     max_audio_samples = math::floor(tensor::shape(output_frames)[3] * decoded_audio.sample_rate / fps)
+     audio = {samples = decoded_audio.samples[:, :max_audio_samples], sample_rate = decoded_audio.sample_rate}
+diff --git a/src/core/cuda/CMakeLists.txt b/src/core/cuda/CMakeLists.txt
+index 05953d4..24ed8a6 100644
+--- a/src/core/cuda/CMakeLists.txt
++++ b/src/core/cuda/CMakeLists.txt
+@@ -37,6 +37,7 @@ if(SD_CUDA)
+     endif()
+     set_source_files_properties(${SD_CUDA_SOURCES} PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/vae_tile_cuda.cu" PROPERTIES COMPILE_OPTIONS "--fmad=false")
++    target_sources(${SD_CUDA_TARGET} PRIVATE sol_vae_qkv_rope.cu)
+     if(SD_CUDA_CUTLASS_PATH)
+         set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/w4_cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS SD_CUDA_W4_CUTLASS)
+         set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/w4_cuda.cu" APPEND PROPERTY INCLUDE_DIRECTORIES "${SD_CUDA_CUTLASS_PATH}/include")
+diff --git a/src/core/cuda/i8_gemm.cu b/src/core/cuda/i8_gemm.cu
+index a06bb56..31dbb93 100644
+--- a/src/core/cuda/i8_gemm.cu
++++ b/src/core/cuda/i8_gemm.cu
+@@ -259,7 +259,7 @@ namespace sd_i8_cutlass {
+     template <class Config, bool StreamK, bool Split = false>
+     struct GatedTypes {
+         static constexpr bool kSplit = Split;
+-        static constexpr bool kBias  = false;
++        static constexpr bool kBias  = !Split;
+         static constexpr bool kGated = true;
+         using Weight                 = int8_t;
+         using Tile                   = typename Config::Tile;
+@@ -271,8 +271,10 @@ namespace sd_i8_cutlass {
+         using Mul                    = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
+         using ScaleX                 = cutlass::epilogue::threadblock::Sm80EVT<Mul, cutlass::epilogue::threadblock::VisitorAccFetch, Col>;
+         using ScaleW                 = cutlass::epilogue::threadblock::Sm80EVT<Mul, ScaleX, Row>;
++        using Add                    = cutlass::epilogue::threadblock::VisitorCompute<AddBias, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
++        using Biased                 = cutlass::epilogue::threadblock::Sm80EVT<Add, ScaleW, Row>;
+         using Store                  = GatedStore<Map>;
+-        using Epilogue               = cutlass::epilogue::threadblock::Sm80EVT<Store, ScaleW>;
++        using Epilogue               = cutlass::epilogue::threadblock::Sm80EVT<Store, std::conditional_t<kBias, Biased, ScaleW>>;
+         using GemmBase               = typename cutlass::gemm::kernel::DefaultGemmUniversal<int8_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 16, int8_t, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 16, float, cutlass::layout::RowMajor, int, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, Tile, Warp, cutlass::gemm::GemmShape<16, 8, 32>, cutlass::epilogue::thread::LinearCombination<float, 4, int, float>, Swizzle, Config::kStages, cutlass::arch::OpMultiplyAddSaturate, cutlass::gemm::SharedMemoryClearOption::kNone, false, false, false, cutlass::layout::NoPermute, cutlass::layout::NoPermute, WeightLayout>::GemmKernel;
+         using VisitorEpilogue        = cutlass::epilogue::threadblock::EpilogueWithVisitorCallbacks<typename GemmBase::Epilogue, Epilogue, 1>;
+         using BaseMma                = typename GemmBase::Mma;
+@@ -321,7 +323,9 @@ namespace sd_i8_cutlass {
+     static typename Types::Gemm::Arguments arguments(const Plan& p, const int8_t* x, const int8_t* w, const float* xs, const float* ws, float* out, const float* bias) {
+         typename Types::ScaleW::Arguments scales = {{{}, {xs, 0.f, {}}, {}}, {ws, 0.f, {}}, {}};
+         typename Types::Epilogue::Arguments epilogue;
+-        if constexpr (Types::kBias) {
++        if constexpr (Types::kGated && Types::kBias) {
++            epilogue = {{scales, {bias, -0.f, {}}, {}}, {{out, {p.n, cute::_1{}, p.rows * p.n}}, p.activation == SDI8GemmActivation::Situ}};
++        } else if constexpr (Types::kBias) {
+             // A negative zero default preserves signed-zero outputs.
+             epilogue = {{scales, {bias, -0.f, {}}, {}}, {out, {p.output_stride, cute::_1{}, p.rows * p.output_stride}}};
+         } else if constexpr (Types::kGated) {
+@@ -338,8 +342,13 @@ namespace sd_i8_cutlass {
+              reinterpret_cast<uintptr_t>(ws) | reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(up_scales) | reinterpret_cast<uintptr_t>(bias)) %
+             16)
+             return GGML_STATUS_FAILED;
+-        auto* paired = static_cast<float*>(scratch);
+-        auto args    = arguments<Types>(p, x, w, xs, p.activation != SDI8GemmActivation::None ? paired : ws, out, bias);
++        auto* paired         = static_cast<float*>(scratch);
++        const size_t pair_sz = (size_t(p.n) * sizeof(float) + 255) / 256 * 256;
++        auto* paired_bias    = (p.activation != SDI8GemmActivation::None && bias && scratch)
++                                   ? reinterpret_cast<float*>(static_cast<char*>(scratch) + pair_sz)
++                                   : nullptr;
++        auto args            = arguments<Types>(p, x, w, xs, p.activation != SDI8GemmActivation::None ? paired : ws, out,
++                                                p.activation != SDI8GemmActivation::None ? paired_bias : bias);
+         if (Kernel::can_implement(args) != cutlass::Status::kSuccess)
+             return GGML_STATUS_FAILED;
+         if (!p.occupancy) {
+@@ -369,6 +378,11 @@ namespace sd_i8_cutlass {
+             pair_scales<<<unsigned((p.n + 255) / 256), 256, 0, stream>>>(ws, up_scales, paired, int(p.n));
+             if (cudaGetLastError() != cudaSuccess)
+                 return GGML_STATUS_FAILED;
++            if (bias && paired_bias) {
++                pair_scales<<<unsigned((p.n + 255) / 256), 256, 0, stream>>>(bias, nullptr, paired_bias, int(p.n));
++                if (cudaGetLastError() != cudaSuccess)
++                    return GGML_STATUS_FAILED;
++            }
+         }
+         if (params.init_workspace(scratch ? static_cast<char*>(scratch) + p.scratch_offset : nullptr, stream) != cutlass::Status::kSuccess)
+             return GGML_STATUS_FAILED;
+@@ -393,7 +407,7 @@ namespace sd_i8_cutlass {
+             bytes = std::max(bytes, params.get_workspace_size());
+         }
+         p.kernel_bytes   = bytes;
+-        p.scratch_offset = p.activation != SDI8GemmActivation::None ? (size_t(p.n) * sizeof(float) + 255) / 256 * 256 : 0;
++        p.scratch_offset = p.activation != SDI8GemmActivation::None ? 2 * ((size_t(p.n) * sizeof(float) + 255) / 256 * 256) : 0;
+         p.launch         = launch<Types>;
+         return true;
+     }
+@@ -506,7 +520,7 @@ SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare_split(ggml_backend_dev_t device, int64
+     return prepare_gemm(device, rows, 2 * n, k, SDI8GemmActivation::Swiglu, workspace, false, true, 2 * n);
+ }
+ ggml_status sd_cuda_i8_gemm_execute(SDI8CudaGemmPlan* plan, const int8_t* x, const int8_t* w, const float* xs, const float* ws, float* out, void* scratch, cudaStream_t stream, const float* bias) {
+-    if (bias && (plan->activation != SDI8GemmActivation::None || plan->packed_w4))
++    if (bias && (plan->packed_w4 || plan->split))
+         return GGML_STATUS_FAILED;
+     return plan->launch(*plan, x, w, xs, ws, out, scratch, stream, nullptr, nullptr, bias);
+ }
+diff --git a/src/core/cuda/int8.cu b/src/core/cuda/int8.cu
+index dd208d7..7de93c7 100644
+--- a/src/core/cuda/int8.cu
++++ b/src/core/cuda/int8.cu
+@@ -714,8 +714,31 @@ namespace SD_CUDA_NAMESPACE {
+                 return 0;
+             const auto* mat = ggml_graph_node(g, first);
+             SDI8Operation op;
+-            if (!supports(device, mat, nullptr) || !sd_ggml_i8_describe(mat, &op) || !op.weight_scale || op.bias)
++            static const bool allow_gated_bias = [] {
++                const char* v = std::getenv("SD_I8_GATED_BIAS");
++                return v == nullptr || std::atoi(v) != 0;
++            }();
++            if (!supports(device, mat, nullptr) || !sd_ggml_i8_describe(mat, &op) || !op.weight_scale)
+                 return 0;
++            if (op.bias) {
++#ifdef SD_CUDA_I8_CUTLASS
++                if (!allow_gated_bias || op.codebook)
++                    return 0;
++                const auto* next_b = ggml_graph_node(g, first + 1);
++                if (next_b->op != GGML_OP_GLU || next_b->src[0] != mat || next_b->src[1] ||
++                    next_b->type != GGML_TYPE_F32 || !ggml_is_contiguous(next_b) ||
++                    ggml_get_glu_op(next_b) != GGML_GLU_OP_SWIGLU || next_b->op_params[1] != 0 ||
++                    !cutlass_compatible(op, next_b))
++                    return 0;
++                size_t ws_b     = 0;
++                auto* gemm_b    = sd_cuda_i8_gemm_prepare(device, ggml_nrows(mat), mat->ne[0], op.k(), SDI8GemmActivation::Swiglu, &ws_b);
++                const bool ok_b = gemm_b != nullptr;
++                sd_cuda_i8_gemm_free(gemm_b);
++                return ok_b ? 2 : 0;
++#else
++                return 0;
++#endif
++            }
+ #ifdef SD_CUDA_I8_CUTLASS
+             if (op.codebook && mat->ne[0] > decoded_chunk_cols(op.k()))
+                 return 0;
+@@ -845,7 +868,7 @@ namespace SD_CUDA_NAMESPACE {
+ #ifdef SD_CUDA_I8_CUTLASS
+                 size_t gemm_bytes = 0;
+                 // Retain cuBLAS when I32 accumulation can overflow.
+-                if (p->use_blas && cutlass_compatible(op, dst) && (!op.bias || p->kind == MAT) &&
++                if (p->use_blas && cutlass_compatible(op, dst) && (!op.bias || p->kind == MAT || (p->kind == GATED && !p->situ)) &&
+                     (p->kind != CONCAT || ggml_nbytes(dst->src[0]) % 16 == 0)) {
+                     if (op.codebook && p->kind == MAT)
+                         prepare_decoded_chunks(device, *p, gemm_bytes);
+diff --git a/src/core/cuda/registration.cu b/src/core/cuda/registration.cu
+index b68001e..d9ea9ab 100644
+--- a/src/core/cuda/registration.cu
++++ b/src/core/cuda/registration.cu
+@@ -32,6 +32,7 @@ namespace SD_CUDA_NAMESPACE {
+     void register_lora(ggml_backend_dev_t device);
+     void register_sage_attention(ggml_backend_dev_t device);
+     void register_sol_attention(ggml_backend_dev_t device);
++    void register_sol_vae_qkv_rope(ggml_backend_dev_t device);
+ #endif
+ 
+     void register_extensions(ggml_backend_dev_t device) {
+@@ -60,6 +61,7 @@ namespace SD_CUDA_NAMESPACE {
+         register_lora(device);
+         register_sage_attention(device);
+         register_sol_attention(device);
++        register_sol_vae_qkv_rope(device);
+ #endif
+ #ifdef SD_CUDA_CUTE_ATTENTION
+         sd_ggml_register_cuda_i8_projection(device);
+diff --git a/src/core/cuda/sol_vae_qkv_rope.cu b/src/core/cuda/sol_vae_qkv_rope.cu
+new file mode 100644
+index 0000000..8e5a91c
+--- /dev/null
++++ b/src/core/cuda/sol_vae_qkv_rope.cu
+@@ -0,0 +1,150 @@
++#include "core/cuda/runtime.h"
++#include "core/ggml_extensions.h"
++
++#include <climits>
++
++namespace sd_cuda {
++
++    static __device__ __forceinline__ float sol_qkv_warp_sum(float v) {
++#pragma unroll
++        for (int mask = 16; mask > 0; mask >>= 1)
++            v = __fadd_rn(v, cuda_shuffle_xor(v, mask));
++        return v;
++    }
++
++    // Bit-exact fused QKV split + Q/K RMSNorm(eps=1e-5) + non-interleaved RoPE -> [dim, seq, 3].
++    // Replaces 192x (chunk + rms_norm(q,k) + rope(q,k) + permute(q,k) + cont(q,k,v)) in Sol-H3-VAE.
++    static __global__ void sol_vae_qkv_rope_f32_kernel(
++        const float* __restrict__ qkv,
++        const float* __restrict__ pe,
++        float* __restrict__ dst,
++        int num_heads,
++        int seq,
++        int rot_half) {
++        const int lane      = threadIdx.x;
++        const int warp      = threadIdx.y;
++        const int64_t row   = (int64_t)blockIdx.x * 4 + warp;
++        const int64_t total = (int64_t)seq * num_heads;
++        if (row >= total)
++            return;
++
++        const int head       = int(row % num_heads);
++        const int token      = int(row / num_heads);
++        const int dim        = num_heads * 64;
++        const float* in_base = qkv + (size_t)row * 192;
++        const float* pe_row  = pe + (size_t)token * (rot_half * 4);
++        const size_t plane   = (size_t)seq * dim;
++        const size_t out_off = (size_t)token * dim + (size_t)head * 64;
++
++        __shared__ float sm[4][64];
++
++        // ---- Q (offset 0) ----
++        {
++            const float v0      = in_base[lane];
++            const float v1      = in_base[lane + 32];
++            const float s0      = sol_qkv_warp_sum(__fmul_rn(v0, v0));
++            const float s1      = sol_qkv_warp_sum(__fmul_rn(v1, v1));
++            const float scale   = rsqrtf(__fadd_rn(s0, s1) * (1.0f / 64.0f) + 1e-5f);
++            sm[warp][lane]      = __fmul_rn(scale, v0);
++            sm[warp][lane + 32] = __fmul_rn(scale, v1);
++            __syncwarp();
++
++            float* out_q = dst + out_off;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int col = j * 32 + lane;
++                float val     = sm[warp][col];
++                if (col < 2 * rot_half) {
++                    const int partner = col < rot_half ? col + rot_half : col - rot_half;
++                    const float other = sm[warp][partner];
++                    const float* m    = pe_row + 4 * (col < rot_half ? col : col - rot_half);
++                    val               = col < rot_half
++                                            ? __fsub_rn(__fmul_rn(val, m[0]), __fmul_rn(other, m[2]))
++                                            : __fadd_rn(__fmul_rn(other, m[2]), __fmul_rn(val, m[0]));
++                }
++                out_q[col] = val;
++            }
++            __syncwarp();
++        }
++
++        // ---- K (offset 64) ----
++        {
++            const float* k_in   = in_base + 64;
++            const float v0      = k_in[lane];
++            const float v1      = k_in[lane + 32];
++            const float s0      = sol_qkv_warp_sum(__fmul_rn(v0, v0));
++            const float s1      = sol_qkv_warp_sum(__fmul_rn(v1, v1));
++            const float scale   = rsqrtf(__fadd_rn(s0, s1) * (1.0f / 64.0f) + 1e-5f);
++            sm[warp][lane]      = __fmul_rn(scale, v0);
++            sm[warp][lane + 32] = __fmul_rn(scale, v1);
++            __syncwarp();
++
++            float* out_k = dst + plane + out_off;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int col = j * 32 + lane;
++                float val     = sm[warp][col];
++                if (col < 2 * rot_half) {
++                    const int partner = col < rot_half ? col + rot_half : col - rot_half;
++                    const float other = sm[warp][partner];
++                    const float* m    = pe_row + 4 * (col < rot_half ? col : col - rot_half);
++                    val               = col < rot_half
++                                            ? __fsub_rn(__fmul_rn(val, m[0]), __fmul_rn(other, m[2]))
++                                            : __fadd_rn(__fmul_rn(other, m[2]), __fmul_rn(val, m[0]));
++                }
++                out_k[col] = val;
++            }
++        }
++
++        // ---- V (offset 128) ----
++        {
++            const float* v_in = in_base + 128;
++            float* out_v      = dst + 2 * plane + out_off;
++            out_v[lane]       = v_in[lane];
++            out_v[lane + 32]  = v_in[lane + 32];
++        }
++    }
++
++    static bool sol_vae_qkv_rope_supports(ggml_backend_dev_t, const ggml_tensor* dst, void*) {
++        if (!sd_ggml_sol_vae_qkv_rope_describe(dst))
++            return false;
++        const int64_t total = (dst->ne[0] / 64) * dst->ne[1];
++        return total > 0 && (total + 3) / 4 <= INT32_MAX;
++    }
++
++    static ggml_status sol_vae_qkv_rope_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
++        ggml_ext_gpu_context context;
++        auto* dst = nodes[0];
++        if (!cuda_context(execution->backend, &context) || !sd_ggml_sol_vae_qkv_rope_describe(dst))
++            return GGML_STATUS_FAILED;
++
++        const auto* qkv     = dst->src[0];
++        const auto* pe      = dst->src[1];
++        const int num_heads = int(dst->ne[0] / 64);
++        const int seq       = int(dst->ne[1]);
++        const int rot_half  = int(pe->ne[2]);
++        const int64_t total = (int64_t)seq * num_heads;
++
++        auto stream = static_cast<CUDAStream>(context.stream);
++        sol_vae_qkv_rope_f32_kernel<<<unsigned((total + 3) / 4), dim3(32, 4), 0, stream>>>(
++            static_cast<const float*>(qkv->data),
++            static_cast<const float*>(pe->data),
++            static_cast<float*>(dst->data),
++            num_heads,
++            seq,
++            rot_half);
++        return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++    }
++
++    void register_sol_vae_qkv_rope(ggml_backend_dev_t device) {
++        ggml_ext_kernel_desc desc = {};
++        desc.abi_version          = GGML_EXT_ABI_VERSION;
++        desc.name                 = "sd.sol_vae_qkv_rope.cuda.v1";
++        desc.op                   = GGML_OP_CUSTOM;
++        desc.custom_op            = sd_ggml_sol_vae_qkv_rope_op();
++        desc.priority             = 100;
++        desc.supports             = sol_vae_qkv_rope_supports;
++        desc.execute              = sol_vae_qkv_rope_execute;
++        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++    }
++}
+diff --git a/src/core/ggml_extensions.cpp b/src/core/ggml_extensions.cpp
+index 8a2a435..7f1e5d0 100644
+--- a/src/core/ggml_extensions.cpp
++++ b/src/core/ggml_extensions.cpp
+@@ -327,6 +327,39 @@ bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node) {
+            swiglu_bias_infer(node->src, 2, nullptr, &out) && node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
+ }
+ 
++static bool sol_vae_qkv_rope_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
++    if (count != 2 || !inputs[0] || !inputs[1])
++        return false;
++    const auto* qkv = inputs[0];
++    const auto* pe  = inputs[1];
++    if (qkv->type != GGML_TYPE_F32 || pe->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(qkv) || !ggml_is_contiguous(pe) ||
++        qkv->ne[2] != 1 || qkv->ne[3] != 1 || qkv->ne[0] <= 0 || (qkv->ne[0] % 192) != 0 ||
++        qkv->ne[1] <= 0 || pe->ne[0] != 2 || pe->ne[1] != 2 ||
++        pe->ne[2] <= 0 || pe->ne[2] > 32 || pe->ne[3] != qkv->ne[1])
++        return false;
++    *out = {GGML_TYPE_F32, {qkv->ne[0] / 3, qkv->ne[1], 3, 1}};
++    return true;
++}
++
++ggml_ext_op_t sd_ggml_sol_vae_qkv_rope_op() {
++    static const auto op = [] {
++        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sol_vae_qkv_rope.v1", 0, sol_vae_qkv_rope_infer};
++        auto result                 = ggml_ext_register_op(&desc);
++        GGML_ASSERT(result);
++        return result;
++    }();
++    return op;
++}
++
++bool sd_ggml_sol_vae_qkv_rope_describe(const ggml_tensor* node) {
++    if (ggml_ext_op_get(node) != sd_ggml_sol_vae_qkv_rope_op() || !ggml_is_contiguous(node))
++        return false;
++    ggml_ext_tensor_desc out;
++    return sol_vae_qkv_rope_infer(node->src, 2, nullptr, &out) &&
++           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
++}
++
+ bool sd_ggml_valid_convrot_group(int group) {
+     return group == 1 || group == 4 || group == 16 || group == 64 || group == 256;
+ }
+diff --git a/src/core/ggml_extensions.h b/src/core/ggml_extensions.h
+index 7ed4c53..1eb011b 100644
+--- a/src/core/ggml_extensions.h
++++ b/src/core/ggml_extensions.h
+@@ -236,6 +236,9 @@ ggml_ext_op_t sd_ggml_sol_attn_op();
+ 
+ bool sd_ggml_sol_attn_describe(const ggml_tensor* node, SDSolAttentionParams* params);
+ 
++ggml_ext_op_t sd_ggml_sol_vae_qkv_rope_op();
++bool sd_ggml_sol_vae_qkv_rope_describe(const ggml_tensor* node);
++
+ ggml_ext_op_t sd_ggml_spark_attn_op();
+ 
+ bool sd_ggml_spark_attn_describe(const ggml_tensor* node, SDSparkAttentionParams* params);
+diff --git a/src/dgl/bindings/latents.cpp b/src/dgl/bindings/latents.cpp
+index 12b3572..f1abf0c 100644
+--- a/src/dgl/bindings/latents.cpp
++++ b/src/dgl/bindings/latents.cpp
+@@ -87,6 +87,14 @@ namespace sd::dgl {
+         return tensor_value(std::move(result));
+     }
+ 
++    Value audio_vae_prefetch(Values& args, RunState&) {
++        auto& engine = *object<AudioVAE>(args, "vae");
++        Model::ExecutionScope scope(engine);
++        scope.require_ready();
++        const bool started = engine.prefetch_ltx_audio_latent(float_tensor(args, "latent"));
++        return Value::literal(started);
++    }
++
+     Value audio_vae_decode(Values& args, RunState&) {
+         auto& engine = *object<AudioVAE>(args, "vae");
+         Model::ExecutionScope scope(engine);
+diff --git a/src/dgl/bindings/latents.h b/src/dgl/bindings/latents.h
+index 20f555e..16011af 100644
+--- a/src/dgl/bindings/latents.h
++++ b/src/dgl/bindings/latents.h
+@@ -11,6 +11,7 @@ namespace sd::dgl {
+     Value encode_ip_adapter(Values& args, RunState&);
+     Value upscale_latent(Values& args, RunState&);
+     Value audio_vae_encode(Values& args, RunState&);
++    Value audio_vae_prefetch(Values& args, RunState&);
+     Value audio_vae_decode(Values& args, RunState&);
+     Value execute_audio_latent_shape(Values& args, RunState&);
+     Value execute_ltx_video_positions(Values& args, RunState&);
+diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
+index f586207..ffba630 100644
+--- a/src/dgl/bindings/registration.cpp
++++ b/src/dgl/bindings/registration.cpp
+@@ -709,6 +709,8 @@ namespace sd::dgl {
+             {Kind::Tensor}, upscale_latent);
+         registry["audio_vae_encode"] = make_operation(
+             {required("vae", Kind::AudioVAE), required("samples", Kind::Tensor), integer("sample_rate", 1000, 384000)}, {Kind::Tensor}, audio_vae_encode);
++        registry["audio_vae_prefetch"] = make_operation(
++            {required("vae", Kind::AudioVAE), required("latent", Kind::Tensor)}, {Kind::Boolean}, audio_vae_prefetch);
+         registry["audio_vae_decode"] = make_operation(
+             {required("vae", Kind::AudioVAE), required("latent", Kind::Tensor)}, audio_signature(), audio_vae_decode);
+     }
+@@ -807,7 +809,7 @@ namespace sd::dgl {
+         for (const auto* name : {"controlnet::apply", "ip_adapter::apply", "pulid::apply"})
+             registry.at(name).model_use = Operation::ModelUse::Capture;
+         registry.at("preview").model_use = Operation::ModelUse::Preview;
+-        for (const auto* name : {"audio_vae_decode", "audio_vae_encode", "detections::detect", "encode_audio", "encode_prompt", "encode_vision",
++        for (const auto* name : {"audio_vae_prefetch", "audio_vae_decode", "audio_vae_encode", "detections::detect", "encode_audio", "encode_prompt", "encode_vision",
+                                  "ip_adapter::project", "photomaker::apply", "photomaker::encode_images", "photomaker::encode_prompt",
+                                  "relayvsr::decode", "sample", "sefi::sample", "upscale", "upscale_latent", "vae_decode", "vae_encode"})
+             registry.at(name).log_duration = true;
+diff --git a/src/dgl/models/audio_vae.cpp b/src/dgl/models/audio_vae.cpp
+index c6dda8e..6825ef6 100644
+--- a/src/dgl/models/audio_vae.cpp
++++ b/src/dgl/models/audio_vae.cpp
+@@ -15,6 +15,14 @@ namespace sd::dgl::models {
+         : Model(std::move(manager)),
+           runtime_(*this, std::move(backends), ModelComponent::AudioVAE, SDBackendModule::VAE, [this] { return build_runners(); }) {}
+ 
++    AudioVAE::~AudioVAE() {
++        if (has_pending_decode_ && pending_decode_.valid()) {
++            try {
++                pending_decode_.wait();
++            } catch (...) {}
++        }
++    }
++
+     bool AudioVAE::init(ModelLoadParams params) {
+         return runtime_.init(std::move(params), load_component_catalog<ModelComponent::AudioVAE>);
+     }
+@@ -32,10 +40,32 @@ namespace sd::dgl::models {
+         return sd::vae::audio_latent_shape(version(), frames, fps);
+     }
+ 
++    bool AudioVAE::prefetch_ltx_audio_latent(const sd::Tensor<float>& audio_latent) {
++        if (has_pending_decode_ && pending_decode_.valid()) {
++            try {
++                pending_decode_.wait();
++            } catch (...) {}
++            has_pending_decode_ = false;
++        }
++        if (audio_vae_model == nullptr || audio_latent.empty()) {
++            return false;
++        }
++        has_pending_decode_ = audio_vae_model->start_async_decode(n_threads, audio_latent, pending_decode_);
++        return has_pending_decode_;
++    }
++
+     sd::Tensor<float> AudioVAE::decode_ltx_audio_latent(const sd::Tensor<float>& audio_latent) {
+         if (audio_vae_model == nullptr || audio_latent.empty()) {
+             return {};
+         }
++        if (has_pending_decode_ && pending_decode_.valid()) {
++            has_pending_decode_ = false;
++            report_run_progress("audio_decode");
++            auto waveform = pending_decode_.get();
++            if (!waveform.empty()) {
++                return waveform;
++            }
++        }
+         report_run_progress("audio_decode");
+         auto waveform = audio_vae_model->decode(n_threads, audio_latent);
+         return waveform;
+diff --git a/src/dgl/models/audio_vae.h b/src/dgl/models/audio_vae.h
+index 4b90cd5..cdc6d2e 100644
+--- a/src/dgl/models/audio_vae.h
++++ b/src/dgl/models/audio_vae.h
+@@ -1,6 +1,7 @@
+ #ifndef __SD_DGL_MODELS_AUDIO_VAE_H__
+ #define __SD_DGL_MODELS_AUDIO_VAE_H__
+ 
++#include <future>
+ #include "core/tensor.hpp"
+ #include "dgl/models/fwd.h"
+ #include "dgl/models/model_runtime.h"
+@@ -8,6 +9,8 @@
+ namespace sd::dgl::models {
+     class AudioVAE final : public Model {
+         ModelRuntime runtime_;
++        std::future<Tensor<float>> pending_decode_;
++        bool has_pending_decode_ = false;
+ 
+         bool refresh_weights() override { return runtime_.refresh_weights(); }
+         bool attach_loras() override { return runtime_.attach_loras(); }
+@@ -23,7 +26,9 @@ namespace sd::dgl::models {
+         std::shared_ptr<AudioVAERunner> audio_vae_model;
+ 
+         AudioVAE(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends);
++        ~AudioVAE() override;
+         std::vector<int64_t> latent_shape(int frames, int fps) const;
++        bool prefetch_ltx_audio_latent(const Tensor<float>& latent);
+         Tensor<float> decode_ltx_audio_latent(const Tensor<float>& latent);
+     };
+ }
+diff --git a/src/model/vae/audio_vae.hpp b/src/model/vae/audio_vae.hpp
+index 2fa0f11..f8a9e8c 100644
+--- a/src/model/vae/audio_vae.hpp
++++ b/src/model/vae/audio_vae.hpp
+@@ -1,6 +1,7 @@
+ #ifndef __SD_MODEL_VAE_AUDIO_VAE_HPP__
+ #define __SD_MODEL_VAE_AUDIO_VAE_HPP__
+ 
++#include <future>
+ #include "core/ggml_runner.h"
+ #include "core/util.h"
+ 
+@@ -20,6 +21,14 @@ struct AudioVAERunner : public GGMLRunner {
+     }
+     virtual sd::Tensor<float> decode(int n_threads,
+                                      const sd::Tensor<float>& latent_tensor) = 0;
++    virtual bool start_async_decode(int n_threads,
++                                    const sd::Tensor<float>& latent_tensor,
++                                    std::future<sd::Tensor<float>>& out_future) {
++        SD_UNUSED(n_threads);
++        SD_UNUSED(latent_tensor);
++        SD_UNUSED(out_future);
++        return false;
++    }
+     virtual int input_sample_rate() const {
+         return output_sample_rate();
+     }
+diff --git a/src/model/vae/minimax_h3_audio_vae.hpp b/src/model/vae/minimax_h3_audio_vae.hpp
+index 7737d52..a31e9b8 100644
+--- a/src/model/vae/minimax_h3_audio_vae.hpp
++++ b/src/model/vae/minimax_h3_audio_vae.hpp
+@@ -2,6 +2,8 @@
+ #define __SD_MODEL_VAE_MINIMAX_H3_AUDIO_VAE_HPP__
+ 
+ #include <array>
++#include <cstdlib>
++#include <future>
+ #include <string>
+ #include <vector>
+ 
+@@ -430,6 +432,8 @@ namespace MiniMaxH3 {
+     struct AudioVAERunner : public ::AudioVAERunner {
+         AudioVAE model;
+         std::string weight_prefix;
++        ggml_backend_t async_backend_ = nullptr;
++        ggml_gallocr_t async_allocr_  = nullptr;
+ 
+         AudioVAERunner(ggml_backend_t backend,
+                        const String2TensorStorage& tensor_storage_map,
+@@ -440,6 +444,17 @@ namespace MiniMaxH3 {
+             model.init(params_ctx, tensor_storage_map, prefix);
+         }
+ 
++        ~AudioVAERunner() override {
++            if (async_allocr_ != nullptr) {
++                ggml_gallocr_free(async_allocr_);
++                async_allocr_ = nullptr;
++            }
++            if (async_backend_ != nullptr) {
++                ggml_backend_free(async_backend_);
++                async_backend_ = nullptr;
++            }
++        }
++
+         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
+             model.get_param_tensors(tensors, weight_prefix);
+         }
+@@ -481,6 +496,123 @@ namespace MiniMaxH3 {
+             };
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 4);
+         }
++
++        bool start_async_decode(int n_threads,
++                                const sd::Tensor<float>& latent_tensor,
++                                std::future<sd::Tensor<float>>& out_future) override {
++            SD_UNUSED(n_threads);
++            const char* env_p = std::getenv("SD_PARALLEL_AUDIO");
++            if (env_p && env_p[0] == '0') {
++                return false;
++            }
++            if (runtime_backend == nullptr || !sd_backend_is(runtime_backend, "CUDA") || latent_tensor.empty()) {
++                return false;
++            }
++            std::map<std::string, ggml_tensor*> pmap;
++            get_param_tensors(pmap);
++            if (pmap.empty()) {
++                return false;
++            }
++            for (const auto& kv : pmap) {
++                ggml_tensor* t = kv.second;
++                if (t == nullptr || t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
++                    return false;
++                }
++            }
++            if (async_backend_ == nullptr) {
++                ggml_backend_dev_t dev = ggml_backend_get_device(runtime_backend);
++                if (dev == nullptr) {
++                    return false;
++                }
++                async_backend_ = ggml_backend_dev_init(dev, nullptr);
++                if (async_backend_ == nullptr) {
++                    return false;
++                }
++                async_allocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(async_backend_));
++                if (async_allocr_ == nullptr) {
++                    ggml_backend_free(async_backend_);
++                    async_backend_ = nullptr;
++                    return false;
++                }
++            }
++
++            constexpr size_t kGraphNodes = 655360;
++            const size_t ctx_mem         = ggml_tensor_overhead() * 131072 + ggml_graph_overhead_custom(kGraphNodes, false);
++            auto ctx_buf                 = std::make_shared<std::vector<uint8_t>>(ctx_mem);
++            ggml_init_params init_p{ctx_mem, ctx_buf->data(), true};
++            ggml_context* ctx = ggml_init(init_p);
++            if (ctx == nullptr) {
++                return false;
++            }
++
++            ggml_tensor* one_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++            ggml_set_name(one_t, "ggml_runner_build_in_tensor:one");
++            ggml_set_input(one_t);
++
++            ggml_tensor* zero_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
++            ggml_set_name(zero_t, "ggml_runner_build_in_tensor:zero_int");
++            ggml_set_input(zero_t);
++
++            ggml_tensor* latent = sd::make_ggml_tensor(ctx, latent_tensor, false);
++            ggml_set_input(latent);
++
++            ggml_cgraph* graph = ggml_new_graph_custom(ctx, kGraphNodes, false);
++            GGMLRunnerContext rctx;
++            rctx.ggml_ctx     = ctx;
++            rctx.graph        = graph;
++            rctx.backend      = async_backend_;
++            rctx.attn_type    = attn_type;
++            rctx.conv_scale   = conv_scale;
++            rctx.linear_scale = linear_scale;
++            rctx.attn_scale   = attn_scale;
++            std::vector<std::pair<ggml_tensor*, const void*>> extra_inputs;
++            rctx.set_backend_tensor_data = [&](ggml_tensor* t, const void* d) {
++                ggml_set_input(t);
++                extra_inputs.emplace_back(t, d);
++            };
++
++            ggml_tensor* waveform = model.decode(&rctx, latent);
++            if (waveform == nullptr) {
++                ggml_free(ctx);
++                return false;
++            }
++            ggml_set_output(waveform);
++            ggml_build_forward_expand(graph, waveform);
++            ggml_build_forward_expand(graph, one_t);
++            ggml_build_forward_expand(graph, zero_t);
++
++            if (!ggml_gallocr_alloc_graph(async_allocr_, graph)) {
++                ggml_free(ctx);
++                return false;
++            }
++
++            static const float kOne   = 1.0f;
++            static const int32_t kZer = 0;
++            ggml_backend_tensor_set(one_t, &kOne, 0, sizeof(float));
++            ggml_backend_tensor_set(zero_t, &kZer, 0, sizeof(int32_t));
++            ggml_backend_tensor_set(latent, latent_tensor.data(), 0, ggml_nbytes(latent));
++            for (const auto& kv : extra_inputs) {
++                if (kv.first && kv.second && kv.first->buffer) {
++                    ggml_backend_tensor_set(kv.first, kv.second, 0, ggml_nbytes(kv.first));
++                }
++            }
++
++            ggml_backend_t backend = async_backend_;
++            out_future             = std::async(std::launch::async, [backend, ctx, ctx_buf, graph, waveform]() -> sd::Tensor<float> {
++                sd::Tensor<float> out;
++                try {
++                    const ggml_status st = ggml_backend_graph_compute(backend, graph);
++                    if (st == GGML_STATUS_SUCCESS) {
++                        out = restore_trailing_singleton_dims(sd::make_sd_tensor_from_ggml<float>(waveform), 4);
++                    }
++                } catch (...) {
++                    out = {};
++                }
++                ggml_free(ctx);
++                return out;
++            });
++            return true;
++        }
+     };
+ 
+ }  // namespace MiniMaxH3
+diff --git a/src/model/vae/minimax_h3_sol_attention.hpp b/src/model/vae/minimax_h3_sol_attention.hpp
+index cc98ada..b468455 100644
+--- a/src/model/vae/minimax_h3_sol_attention.hpp
++++ b/src/model/vae/minimax_h3_sol_attention.hpp
+@@ -3,6 +3,8 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdlib>
++#include <string>
+ #include <map>
+ #include <utility>
+ #include <vector>
+@@ -106,7 +108,11 @@ namespace MiniMaxH3VAE {
+                     }
+                 }
+                 // Bound the workspace of backends that fall back to unfused attention.
+-                constexpr size_t max_windows = 4;
++                static const size_t max_windows = []() -> size_t {
++                    const char* v = std::getenv("SD_SOL_VAE_MAX_WINDOWS");
++                    int n         = v ? std::atoi(v) : 64;
++                    return n > 0 ? static_cast<size_t>(n) : 4;
++                }();
+                 for (const auto& group : groups) {
+                     const auto& windows = group.second;
+                     for (size_t first_window = 0; first_window < windows.size(); first_window += max_windows) {
+@@ -166,11 +172,31 @@ namespace MiniMaxH3VAE {
+                             }
+                             return rows;
+                         };
+-                        auto attended = ggml_ext_attention_ext(runner_ctx,
+-                                                               window(0, batch.queries, batch.previous_queries),
+-                                                               window(1, batch.keys, batch.previous_keys),
+-                                                               window(2, batch.keys, batch.previous_keys),
+-                                                               heads, nullptr, false, runner_ctx->attn_type);
++                        static const SDAttentionType sol_vae_attn_override = []() -> SDAttentionType {
++                            const char* v = std::getenv("SD_SOL_VAE_ATTN");
++                            if (!v || !*v)
++                                return SDAttentionType::DEFAULT;
++                            std::string s(v);
++                            if (s == "sage3")
++                                return SDAttentionType::SAGE3;
++                            if (s == "sage2++")
++                                return SDAttentionType::SAGE2_PLUS_PLUS;
++                            if (s == "sage2")
++                                return SDAttentionType::SAGE2;
++                            if (s == "int8" || s == "i8")
++                                return SDAttentionType::INT8;
++                            if (s == "flash")
++                                return SDAttentionType::FLASH;
++                            return SDAttentionType::DEFAULT;
++                        }();
++                        const auto vae_attn = sol_vae_attn_override != SDAttentionType::DEFAULT
++                                                  ? sol_vae_attn_override
++                                                  : runner_ctx->attn_type;
++                        auto attended       = ggml_ext_attention_ext(runner_ctx,
++                                                                     window(0, batch.queries, batch.previous_queries),
++                                                                     window(1, batch.keys, batch.previous_keys),
++                                                                     window(2, batch.keys, batch.previous_keys),
++                                                                     heads, nullptr, false, vae_attn);
+                         auto indices  = ggml_reshape_1d(ctx, batch.output_rows, ggml_nelements(batch.output_rows));
+                         output        = ggml_set_rows(ctx, output, ggml_reshape_2d(ctx, attended, dim, indices->ne[0]), indices);
+                         runner_ctx->expand_graph(output);
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+index 31c431d..8ea386e 100644
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
+ #include <tuple>
+@@ -358,6 +359,29 @@ namespace MiniMaxH3VAE {
+             auto to_out = std::dynamic_pointer_cast<Linear>(blocks["to_out"]);
+             if (sol != nullptr) {
+                 auto project_rows = [&](ggml_tensor* rows, ggml_tensor* local_pe) {
++#ifndef SD_USE_UPSTREAM_GGML
++                    static const bool fused_sol_qkv = [] {
++                        const char* v = std::getenv("SD_FUSED_SOL_VAE_QKV");
++                        return v == nullptr || std::atoi(v) != 0;
++                    }();
++                    if (fused_sol_qkv && ctx->backend && rows->ne[2] == 1 && rows->ne[3] == 1 && (dim % 64) == 0) {
++                        auto to_qkv         = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
++                        auto qkv_projection = to_qkv->forward(ctx, norm.forward(ctx, rows));
++                        sd_ggml_register_extensions(ctx->backend);
++                        ggml_tensor* inputs[2] = {
++                            ggml_is_contiguous(qkv_projection) ? qkv_projection : ggml_cont(ctx->ggml_ctx, qkv_projection),
++                            ggml_is_contiguous(local_pe) ? local_pe : ggml_cont(ctx->ggml_ctx, local_pe),
++                        };
++                        auto packed = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_sol_vae_qkv_rope_op(), inputs, 2, nullptr);
++                        if (packed && ggml_backend_supports_op(ctx->backend, packed)) {
++                            return std::array<ggml_tensor*, 3>{
++                                ggml_view_2d(ctx->ggml_ctx, packed, dim, rows->ne[1], packed->nb[1], 0),
++                                ggml_view_2d(ctx->ggml_ctx, packed, dim, rows->ne[1], packed->nb[1], packed->nb[2]),
++                                ggml_view_2d(ctx->ggml_ctx, packed, dim, rows->ne[1], packed->nb[1], 2 * packed->nb[2]),
++                            };
++                        }
++                    }
++#endif
+                     auto [q, k, v] = project_sol(ctx, norm.forward(ctx, rows), local_pe);
+                     auto as_rows   = [&](ggml_tensor* tensor) {
+                         return ggml_reshape_2d(ctx->ggml_ctx, ggml_cont(ctx->ggml_ctx, tensor), dim, rows->ne[1]);
+@@ -530,7 +554,9 @@ namespace MiniMaxH3VAE {
+             }
+             h = ggml_concat(ctx->ggml_ctx, h, registers, 1);
+ 
+-            const int64_t rows_per_chunk = sol ? width * height + sol_global_rows : 0;
++            const char* no_chunk_env     = std::getenv("SD_SOL_VAE_NO_CHUNK");
++            const bool no_chunk          = no_chunk_env && no_chunk_env[0] == '1';
++            const int64_t rows_per_chunk = (sol && !no_chunk) ? width * height + sol_global_rows : 0;
+             for (int i = 0; i < num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<DecoderBlock>(
+                     blocks[(sol ? "blocks." : "transformer_blocks.") + std::to_string(i)]);

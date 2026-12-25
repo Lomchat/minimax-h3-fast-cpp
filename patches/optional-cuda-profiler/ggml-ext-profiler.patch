@@ -1,0 +1,137 @@
+diff --git a/src/ggml-ext.cpp b/src/ggml-ext.cpp
+index 14f684e..e2397bc 100644
+--- a/src/ggml-ext.cpp
++++ b/src/ggml-ext.cpp
+@@ -2,6 +2,9 @@
+ #include "ggml-impl.h"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+@@ -674,30 +677,112 @@ size_t ggml_ext_plan_workspace_size(const ggml_ext_plan * plan) {
+     return size;
+ }
+ 
++static bool ggml_ext_profile_enabled() {
++    static const bool on = [] {
++        const char * v = getenv("SD_CUDA_PROFILE");
++        return v != nullptr && atoi(v) != 0;
++    }();
++    return on;
++}
++
+ static ggml_status ggml_ext_plan_execute(ggml_ext_plan * plan, ggml_cgraph * graph) {
++    const bool prof = ggml_ext_profile_enabled();
++    struct ProfStat { double ms = 0.0; int calls = 0; };
++    std::unordered_map<std::string, ProfStat> stats;
++    using Clock = std::chrono::steady_clock;
++    const auto t_graph0 = prof ? Clock::now() : Clock::time_point{};
++
++    auto label_native_view = [&](int a, int b) -> std::string {
++        std::string lbl = "native:";
++        int added = 0;
++        for (int i = a; i < b && added < 3; ++i) {
++            auto op = graph->nodes[i]->op;
++            if (op == GGML_OP_NONE || op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE)
++                continue;
++            if (added > 0) lbl += "+";
++            lbl += ggml_op_name(op);
++            ++added;
++        }
++        if (added == 0) lbl += "noop";
++        return lbl;
++    };
++
+     int first = 0;
+     for (auto & step : plan->steps) {
+         if (first < step.first) {
+             auto view = ggml_graph_view(graph, first, step.first);
+             view.uid = step.native_uid;
++            auto t0 = prof ? Clock::now() : Clock::time_point{};
++            if (prof) ggml_backend_synchronize(plan->backend);
++            if (prof) t0 = Clock::now();
+             auto status = plan->backend->iface.graph_compute(plan->backend, &view);
+             if (status != GGML_STATUS_SUCCESS) {
+                 return status;
+             }
++            if (prof) {
++                ggml_backend_synchronize(plan->backend);
++                double dt = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++                auto & s = stats[label_native_view(first, step.first)];
++                s.ms += dt; s.calls += 1;
++            }
+         }
+         const auto & desc = step.kernel->desc;
+         ggml_ext_execution_context context = { GGML_EXT_ABI_VERSION, plan->backend,
+                                               step.workspace_size ? plan->workspace : nullptr };
++        auto t0 = prof ? Clock::now() : Clock::time_point{};
++        if (prof) ggml_backend_synchronize(plan->backend);
++        if (prof) t0 = Clock::now();
+         auto status = desc.execute(&context, step.nodes.data(), (int) step.nodes.size(), step.state, desc.user_data);
+         if (status != GGML_STATUS_SUCCESS) {
+             return status;
+         }
++        if (prof) {
++            ggml_backend_synchronize(plan->backend);
++            double dt = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++            std::string key = desc.name ? desc.name : "ext";
++            if (step.nodes.size() == 1 && step.nodes[0]) {
++                key += "[" + std::to_string(step.nodes[0]->ne[0]) + "x" + std::to_string(ggml_nrows(step.nodes[0])) + "]";
++            } else if (!step.nodes.empty() && step.nodes.back()) {
++                key += "[n=" + std::to_string(step.nodes.size()) + "," + std::to_string(step.nodes.back()->ne[0]) + "x" + std::to_string(ggml_nrows(step.nodes.back())) + "]";
++            }
++            auto & s = stats[key];
++            s.ms += dt; s.calls += 1;
++        }
+         first = step.first + (int) step.nodes.size();
+     }
+     if (first < graph->n_nodes) {
+         auto view = ggml_graph_view(graph, first, graph->n_nodes);
+         view.uid = plan->tail_uid;
+-        return plan->backend->iface.graph_compute(plan->backend, &view);
++        auto t0 = prof ? Clock::now() : Clock::time_point{};
++        if (prof) ggml_backend_synchronize(plan->backend);
++        if (prof) t0 = Clock::now();
++        auto status = plan->backend->iface.graph_compute(plan->backend, &view);
++        if (status != GGML_STATUS_SUCCESS) {
++            return status;
++        }
++        if (prof) {
++            ggml_backend_synchronize(plan->backend);
++            double dt = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++            auto & s = stats[label_native_view(first, graph->n_nodes)];
++            s.ms += dt; s.calls += 1;
++        }
++    }
++    if (prof) {
++        double tot = std::chrono::duration<double, std::milli>(Clock::now() - t_graph0).count();
++        if (tot >= 20.0) {
++            std::vector<std::pair<std::string, ProfStat>> rows(stats.begin(), stats.end());
++            std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
++            fprintf(stderr, "
++[SD_CUDA_PROFILE] Graph total=%.1f ms (nodes=%d, ext_steps=%zu)
++", tot, graph->n_nodes, plan->steps.size());
++            int shown = 0;
++            for (const auto & r : rows) {
++                if (shown++ >= 22) break;
++                fprintf(stderr, "  %7.1f ms (%4.1f%%) | %4dx | %s
++", r.second.ms, 100.0 * r.second.ms / tot, r.second.calls, r.first.c_str());
++            }
++            fflush(stderr);
++        }
+     }
+     return GGML_STATUS_SUCCESS;
+ }
+@@ -720,7 +805,7 @@ ggml_status ggml_ext_plan_compute(ggml_ext_plan * plan, ggml_cgraph * graph) {
+         }
+     }
+     plan->submitted = true;
+-    if (plan->executor_state) {
++    if (plan->executor_state && !ggml_ext_profile_enabled()) {
+         struct invocation { ggml_ext_plan * plan; ggml_cgraph * graph; } call = {plan, graph};
+         auto status = plan->executor->compute(plan->executor_state, graph, [](void * opaque) {
+             auto * call = static_cast<invocation *>(opaque);

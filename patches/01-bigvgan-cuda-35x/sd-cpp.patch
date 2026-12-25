@@ -1,0 +1,329 @@
+diff --git a/src/core/cuda/CMakeLists.txt b/src/core/cuda/CMakeLists.txt
+index 05953d4..74fe7b2 100644
+--- a/src/core/cuda/CMakeLists.txt
++++ b/src/core/cuda/CMakeLists.txt
+@@ -31,6 +31,7 @@ if(SD_CUDA)
+     enable_language(CUDA)
+     sd_cuda_sources(cuda CUDA)
+     target_sources(${SD_CUDA_TARGET} PRIVATE lora.cu sage_attention.cu sol_attention.cu)
++    target_sources(${SD_CUDA_TARGET} PRIVATE audio_activation1d.cu)
+     set_source_files_properties(sage_attention.cu sol_attention.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+     if(MSVC)
+         set_property(SOURCE sol_attention.cu APPEND PROPERTY COMPILE_OPTIONS -Xcompiler=/Zc:preprocessor)
+diff --git a/src/core/cuda/audio_activation1d.cu b/src/core/cuda/audio_activation1d.cu
+new file mode 100644
+index 0000000..2f87eef
+--- /dev/null
++++ b/src/core/cuda/audio_activation1d.cu
+@@ -0,0 +1,165 @@
++#include "core/cuda/runtime.h"
++#include "core/ggml_extensions.h"
++
++#include <climits>
++#include <cmath>
++#include <cuda_fp16.h>
++
++namespace sd_cuda {
++    static constexpr int ACT1D_TILE_T = 256;
++
++    // Fused BigVGAN Activation1D: Up2 (12-tap polyphase FIR, stride=2, scale=2x)
++    // + SnakeBeta(x) = x + sin^2(exp(alpha)*x) / (exp(beta) + 1e-9)
++    // + Down2 (12-tap anti-aliasing lowpass FIR, stride=2)
++    // All in shared memory in FP32 — replaces ~8,200 GGML launches with 1 kernel per layer.
++    template <bool DOWN_F16>
++    static __global__ void audio_activation1d_kernel(
++        const float* __restrict__ x,
++        const float* __restrict__ up_f,
++        const void* __restrict__ down_f_raw,
++        const float* __restrict__ alpha_in,
++        const float* __restrict__ beta_in,
++        float* __restrict__ out,
++        int T,
++        int C) {
++        const int c = blockIdx.y;
++        if (c >= C)
++            return;
++        const int t0  = blockIdx.x * ACT1D_TILE_T;
++        const int tid = threadIdx.x;
++
++        __shared__ float s_up[12];
++        __shared__ float s_down[12];
++        __shared__ float s_a;
++        __shared__ float s_inv_b;
++        __shared__ float s_x[ACT1D_TILE_T + 14];      // covers [t0 - 6 .. t0 + 263]
++        __shared__ float s_y[2 * ACT1D_TILE_T + 12];  // covers m in [2*t0 - 5 .. 2*t0 + 516]
++
++        if (tid < 12) {
++            // Up2 stride=2 filter gain factor (2.0f) matches UpSample1D::forward
++            s_up[tid] = up_f[tid] * 2.0f;
++            if constexpr (DOWN_F16) {
++                s_down[tid] = __half2float(static_cast<const __half*>(down_f_raw)[tid]);
++            } else {
++                s_down[tid] = static_cast<const float*>(down_f_raw)[tid];
++            }
++        }
++        if (tid == 0) {
++            s_a     = expf(alpha_in[c]);
++            s_inv_b = 1.0f / (expf(beta_in[c]) + 1e-9f);
++        }
++
++        const float* x_ch = x + (size_t)c * T;
++        const int x_base  = t0 - 6;
++        for (int i = tid; i < ACT1D_TILE_T + 14; i += ACT1D_TILE_T) {
++            int xi = x_base + i;
++            if (xi < 0)
++                xi = 0;
++            else if (xi >= T)
++                xi = T - 1;
++            s_x[i] = x_ch[xi];
++        }
++        __syncthreads();
++
++        const float a     = s_a;
++        const float inv_b = s_inv_b;
++        const int m0      = 2 * t0 - 5;
++        const int max_m   = 2 * T - 1;
++
++        for (int ky = tid; ky < 2 * ACT1D_TILE_T + 10; ky += ACT1D_TILE_T) {
++            int m = m0 + ky;
++            if (m < 0)
++                m = 0;
++            else if (m > max_m)
++                m = max_m;
++            const int tm = m >> 1;
++            float val    = 0.0f;
++            if ((m & 1) == 0) {
++                const int base_idx = (tm + 2) - x_base;
++#pragma unroll
++                for (int p = 0; p < 6; ++p) {
++                    val += s_up[2 * p + 1] * s_x[base_idx - p];
++                }
++            } else {
++                const int base_idx = (tm + 3) - x_base;
++#pragma unroll
++                for (int p = 0; p < 6; ++p) {
++                    val += s_up[2 * p] * s_x[base_idx - p];
++                }
++            }
++            const float sn = sinf(val * a);
++            s_y[ky]        = val + (sn * sn) * inv_b;
++        }
++        __syncthreads();
++
++        const int t = t0 + tid;
++        if (t < T) {
++            float acc       = 0.0f;
++            const int y_idx = 2 * tid;
++#pragma unroll
++            for (int d = 0; d < 12; ++d) {
++                acc += s_down[d] * s_y[y_idx + d];
++            }
++            out[(size_t)c * T + t] = acc;
++        }
++    }
++
++    static bool audio_act1d_supports(ggml_backend_dev_t, const ggml_tensor* dst, void*) {
++        return sd_ggml_audio_activation1d_describe(dst) &&
++               dst->ne[0] > 0 && dst->ne[0] <= INT32_MAX / 2 &&
++               dst->ne[1] > 0 && dst->ne[1] <= 65535 &&
++               (dst->ne[0] + ACT1D_TILE_T - 1) / ACT1D_TILE_T <= 65535;
++    }
++
++    static ggml_status audio_act1d_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
++        ggml_ext_gpu_context context;
++        auto* dst = nodes[0];
++        if (!cuda_context(execution->backend, &context) || !sd_ggml_audio_activation1d_describe(dst))
++            return GGML_STATUS_FAILED;
++
++        const auto* x      = dst->src[0];
++        const auto* up_f   = dst->src[1];
++        const auto* down_f = dst->src[2];
++        const auto* alpha  = dst->src[3];
++        const auto* beta   = dst->src[4];
++
++        const int T = int(x->ne[0]);
++        const int C = int(x->ne[1]);
++        const dim3 block(ACT1D_TILE_T);
++        const dim3 grid((T + ACT1D_TILE_T - 1) / ACT1D_TILE_T, C);
++        auto stream = static_cast<CUDAStream>(context.stream);
++
++        if (down_f->type == GGML_TYPE_F16) {
++            audio_activation1d_kernel<true><<<grid, block, 0, stream>>>(
++                static_cast<const float*>(x->data),
++                static_cast<const float*>(up_f->data),
++                down_f->data,
++                static_cast<const float*>(alpha->data),
++                static_cast<const float*>(beta->data),
++                static_cast<float*>(dst->data),
++                T, C);
++        } else {
++            audio_activation1d_kernel<false><<<grid, block, 0, stream>>>(
++                static_cast<const float*>(x->data),
++                static_cast<const float*>(up_f->data),
++                down_f->data,
++                static_cast<const float*>(alpha->data),
++                static_cast<const float*>(beta->data),
++                static_cast<float*>(dst->data),
++                T, C);
++        }
++        return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++    }
++
++    void register_audio_activation1d(ggml_backend_dev_t device) {
++        ggml_ext_kernel_desc desc = {};
++        desc.abi_version          = GGML_EXT_ABI_VERSION;
++        desc.name                 = "sd.audio_activation1d.cuda.v1";
++        desc.op                   = GGML_OP_CUSTOM;
++        desc.custom_op            = sd_ggml_audio_activation1d_op();
++        desc.priority             = 100;
++        desc.supports             = audio_act1d_supports;
++        desc.execute              = audio_act1d_execute;
++        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++    }
++}
+diff --git a/src/core/cuda/registration.cu b/src/core/cuda/registration.cu
+index b68001e..eb9283a 100644
+--- a/src/core/cuda/registration.cu
++++ b/src/core/cuda/registration.cu
+@@ -8,6 +8,9 @@ void sd_ggml_register_cuda_window_attention(ggml_backend_dev_t device);
+ #endif
+ 
+ namespace SD_CUDA_NAMESPACE {
++#if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
++    void register_audio_activation1d(ggml_backend_dev_t device);
++#endif
+     void register_rope(ggml_backend_dev_t device);
+     void register_i8(ggml_backend_dev_t device);
+     void register_requantize(ggml_backend_dev_t device);
+@@ -49,6 +52,9 @@ namespace SD_CUDA_NAMESPACE {
+         register_rms_affine(device);
+         register_vae_pad(device);
+         register_vae_frame_norm(device);
++#if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
++        register_audio_activation1d(device);
++#endif
+ #if !defined(SD_CUDA_VENDOR_MUSA)
+         register_swiglu_f16(device);
+ #endif
+diff --git a/src/core/ggml_extensions.cpp b/src/core/ggml_extensions.cpp
+index 8a2a435..e61af8c 100644
+--- a/src/core/ggml_extensions.cpp
++++ b/src/core/ggml_extensions.cpp
+@@ -238,6 +238,51 @@ static bool vae_pad_3d_infer(ggml_tensor* const* inputs, int count, const void*
+     return true;
+ }
+ 
++static bool audio_activation1d_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
++    if (count != 5)
++        return false;
++    const auto* x      = inputs[0];
++    const auto* up_f   = inputs[1];
++    const auto* down_f = inputs[2];
++    const auto* alpha  = inputs[3];
++    const auto* beta   = inputs[4];
++    for (int i = 0; i < 5; ++i) {
++        if (!inputs[i] || !ggml_is_contiguous(inputs[i]))
++            return false;
++    }
++    if (x->type != GGML_TYPE_F32 || up_f->type != GGML_TYPE_F32 ||
++        (down_f->type != GGML_TYPE_F32 && down_f->type != GGML_TYPE_F16) ||
++        alpha->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32)
++        return false;
++    if (x->ne[2] != 1 || x->ne[3] != 1 || x->ne[0] <= 0 || x->ne[1] <= 0)
++        return false;
++    if (up_f->ne[0] != 12 || ggml_nelements(up_f) != 12 ||
++        down_f->ne[0] != 12 || ggml_nelements(down_f) != 12 ||
++        alpha->ne[0] != x->ne[1] || ggml_nelements(alpha) != x->ne[1] ||
++        beta->ne[0] != x->ne[1] || ggml_nelements(beta) != x->ne[1])
++        return false;
++    *out = {GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}};
++    return true;
++}
++
++ggml_ext_op_t sd_ggml_audio_activation1d_op() {
++    static const auto op = [] {
++        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.audio_activation1d.v1", 0, audio_activation1d_infer};
++        auto result                 = ggml_ext_register_op(&desc);
++        GGML_ASSERT(result);
++        return result;
++    }();
++    return op;
++}
++
++bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node) {
++    if (ggml_ext_op_get(node) != sd_ggml_audio_activation1d_op() || !ggml_is_contiguous(node))
++        return false;
++    ggml_ext_tensor_desc out;
++    return audio_activation1d_infer(node->src, 5, nullptr, &out) &&
++           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
++}
++
+ ggml_ext_op_t sd_ggml_vae_pad_3d_op() {
+     static const auto op = [] {
+         const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.vae_pad_3d.v1", sizeof(SDVAEPad3DParams), vae_pad_3d_infer};
+diff --git a/src/core/ggml_extensions.h b/src/core/ggml_extensions.h
+index 7ed4c53..cd3f0bb 100644
+--- a/src/core/ggml_extensions.h
++++ b/src/core/ggml_extensions.h
+@@ -45,6 +45,9 @@ bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormPara
+ ggml_ext_op_t sd_ggml_swiglu_bias_op();
+ bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node);
+ 
++ggml_ext_op_t sd_ggml_audio_activation1d_op();
++bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node);
++
+ struct SDI8Attributes {
+     int64_t shape[3];
+     int32_t group_size;
+diff --git a/src/model/vae/ltx_audio_vae.hpp b/src/model/vae/ltx_audio_vae.hpp
+index b83d333..e739bd6 100644
+--- a/src/model/vae/ltx_audio_vae.hpp
++++ b/src/model/vae/ltx_audio_vae.hpp
+@@ -2,6 +2,7 @@
+ #define __SD_MODEL_VAE_LTX_AUDIO_VAE_HPP__
+ 
+ #include <cmath>
++#include <cstdlib>
+ #include <limits>
+ #include <numeric>
+ #include <string>
+@@ -602,6 +603,9 @@ namespace LTXV {
+         explicit SnakeBeta1D(int64_t channels)
+             : channels(channels) {}
+ 
++        ggml_tensor* alpha_param() { return params["alpha"]; }
++        ggml_tensor* beta_param() { return params["beta"]; }
++
+         void init_params(ggml_context* ctx,
+                          const String2TensorStorage& tensor_storage_map = {},
+                          const std::string prefix                       = "") override {
+@@ -649,6 +653,29 @@ namespace LTXV {
+             auto up_filter   = params["upsample.filter"];
+             auto down_filter = params["downsample.lowpass.filter"];
+ 
++#ifndef SD_USE_UPSTREAM_GGML
++            static const bool fused_act1d = [] {
++                const char* v = std::getenv("SD_FUSED_AUDIO_ACT");
++                return v == nullptr || std::atoi(v) != 0;
++            }();
++            if (fused_act1d && ctx->backend && up_ratio == 2 && down_ratio == 2 &&
++                up_kernel_size == 12 && down_kernel_size == 12 &&
++                x->ne[2] == 1 && x->ne[3] == 1) {
++                sd_ggml_register_extensions(ctx->backend);
++                ggml_tensor* inputs[5] = {
++                    ggml_is_contiguous(x) ? x : ggml_cont(ctx->ggml_ctx, x),
++                    up_filter,
++                    down_filter,
++                    act->alpha_param(),
++                    act->beta_param(),
++                };
++                auto fused = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_audio_activation1d_op(), inputs, 5, nullptr);
++                if (fused && ggml_backend_supports_op(ctx->backend, fused)) {
++                    return fused;
++                }
++            }
++#endif
++
+             int up_pad       = up_kernel_size / up_ratio - 1;
+             int up_pad_left  = up_pad * up_ratio + (up_kernel_size - up_ratio) / 2;
+             int up_pad_right = up_pad * up_ratio + (up_kernel_size - up_ratio + 1) / 2;

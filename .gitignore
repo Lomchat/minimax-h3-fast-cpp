@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+*.db
+*.mp4
+*.wav
+*.safetensors
+*.gguf
+data/
+build/
+.DS_Store
