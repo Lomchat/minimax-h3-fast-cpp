@@ -84,4 +84,4 @@ Everything is MIT-licensed and ready to reproduce:
 - Modal `@app.server` RTX PRO 6000 template w/ GPU Memory Snapshot + minimal FastAPI Studio UI
 
 Repo: https://github.com/Lomchat/minimax-h3-fast-cpp
-Upstream PRs for `leejet/stable-diffusion.cpp` incoming!
+Upstream PRs are live: `leejet/ggml#31` & `leejet/stable-diffusion.cpp#2726`–`#2729`!

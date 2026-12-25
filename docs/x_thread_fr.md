@@ -83,4 +83,4 @@ Tout est open-source (MIT) et reproductible :
 - Worker serverless Modal (`RTX PRO 6000` + GPU Snapshot) + mini interface web FastAPI
 
 Repo GitHub : https://github.com/Lomchat/minimax-h3-fast-cpp
-Les PRs upstream vers `leejet/stable-diffusion.cpp` arrivent !
+Les PRs upstream sont déjà ouvertes : `leejet/ggml#31` et `leejet/stable-diffusion.cpp#2726`–`#2729` !

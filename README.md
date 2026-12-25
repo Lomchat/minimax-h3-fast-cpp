@@ -37,7 +37,12 @@ Model: Full 50-block 20B MiniMax-H3 DiT pre-merged offline with `Lakonik/pi-H3 1
 
 ## What's Inside: 3 Clean, Orthogonal Upstream Patches
 
-All three patches are verified with `git apply --check` and `git diff --check` against `leejet/stable-diffusion.cpp@0a45f1e` (`ggml@26f3353`) both **individually** and **stacked together with zero conflicts**.
+All patches are verified with `git apply --check` and `git diff --check` against `leejet/stable-diffusion.cpp@0a45f1e` (`ggml@26f3353`) both **individually** and **stacked together with zero conflicts**, and submitted upstream:
+- [`leejet/ggml#31`](https://github.com/leejet/ggml/pull/31) — cuBLAS FP32-pedantic `ConvTranspose1D` + `col2im_1d`
+- [`leejet/stable-diffusion.cpp#2726`](https://github.com/leejet/stable-diffusion.cpp/pull/2726) — Fused BigVGAN `Activation1D` shared-memory CUDA kernel
+- [`leejet/stable-diffusion.cpp#2727`](https://github.com/leejet/stable-diffusion.cpp/pull/2727) — Sol-H3-VAE fused `QKV+RMSNorm+RoPE`, `INT8` attn & biased CUTLASS SwiGLU
+- [`leejet/stable-diffusion.cpp#2728`](https://github.com/leejet/stable-diffusion.cpp/pull/2728) — Parallel async Audio VAE decode on a 2nd CUDA stream
+- [`leejet/stable-diffusion.cpp#2729`](https://github.com/leejet/stable-diffusion.cpp/pull/2729) — Zero-AVI raw RGB24 FFmpeg pipe, binary `/media` endpoint & `no_audio` flag
 
 ### 1. [`patches/01-bigvgan-cuda-35x/`](patches/01-bigvgan-cuda-35x/) — 35× Faster BigVGAN Audio VAE (`1,310 ms → 37.3 ms`)
 Benefits **both MiniMax-H3 Audio VAE and LTX-2 / LTX-2.5 Audio VAE** (shared `ltx_audio_vae.hpp` BigVGAN vocoder):

@@ -1,12 +1,12 @@
 diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
-index 668b587..d630ba2 100644
+index 668b587..2d1ed7f 100644
 --- a/examples/server/async_jobs.cpp
 +++ b/examples/server/async_jobs.cpp
 @@ -2,6 +2,8 @@
  
  #include "async_jobs.h"
  
-+extern "C" void sd_h3_set_skip_audio_decode(bool skip);
++extern "C" SD_API void sd_h3_set_skip_audio_decode(bool skip);
 +
  #include <algorithm>
  #include <chrono>
@@ -202,22 +202,27 @@ index b5201a7..b668a6a 100644
      SDOptPtr to_video_opt() { return gen_params.to_video_opt(); }
  };
 diff --git a/src/api/generation_video.cpp b/src/api/generation_video.cpp
-index 8e4a963..04d2b1a 100644
+index 8e4a963..f29d481 100644
 --- a/src/api/generation_video.cpp
 +++ b/src/api/generation_video.cpp
-@@ -5,6 +5,11 @@
+@@ -1,10 +1,16 @@
+ #include "api/generation_program.h"
++#include "stable-diffusion.h"
+ 
+ #include <algorithm>
+ #include <cmath>
  
  #include "model/vae/audio_geometry.hpp"
  
 +static thread_local bool g_sd_h3_skip_audio_decode = false;
-+extern "C" __attribute__((visibility("default"))) void sd_h3_set_skip_audio_decode(bool skip) {
++extern "C" SD_API void sd_h3_set_skip_audio_decode(bool skip) {
 +    g_sd_h3_skip_audio_decode = skip;
 +}
 +
  namespace sd::api {
      static void predictor_option(GenerationTemplate& request, const std::string& option) {
          request.fields["predictor_options"] += option;
-@@ -43,7 +48,9 @@ namespace sd::api {
+@@ -43,7 +49,9 @@ namespace sd::api {
          auto path            = text(settings.audio_vae_path);
          if (path.empty())
              path = request.context.model.embedded_audio_vae;
