@@ -1,6 +1,6 @@
 # Thread X / Twitter (Français)
 
-> Astuce : attache une courte vidéo MP4 de 5s (avec le son !) au Tweet 1, et une capture propre du tableau de benchmarks au Tweet 2. Remplace `<GITHUB_URL>` après publication.
+> Astuce : attache une courte vidéo MP4 de 5s (avec le son !) au Tweet 1, et une capture propre du tableau de benchmarks au Tweet 2. Remplace `https://github.com/Lomchat/minimax-h3-fast-cpp` après publication.
 
 ---
 
@@ -82,5 +82,5 @@ Tout est open-source (MIT) et reproductible :
 - Script de pré-merge `MiniMax-H3 + pi-H3 1.5` + quantification exacte Hadamard-256 `INT8 ConvRot`
 - Worker serverless Modal (`RTX PRO 6000` + GPU Snapshot) + mini interface web FastAPI
 
-Repo GitHub : <GITHUB_URL>
+Repo GitHub : https://github.com/Lomchat/minimax-h3-fast-cpp
 Les PRs upstream vers `leejet/stable-diffusion.cpp` arrivent !

@@ -1,6 +1,6 @@
 # X / Twitter Launch Thread (English)
 
-> Tip: Attach a short 5s generated 720p or 480p MP4 clip (with audio!) to Tweet 1, and a clean screenshot of the benchmark table to Tweet 2. Replace `<GITHUB_URL>` once published.
+> Tip: Attach a short 5s generated 720p or 480p MP4 clip (with audio!) to Tweet 1, and a clean screenshot of the benchmark table to Tweet 2. Replace `https://github.com/Lomchat/minimax-h3-fast-cpp` once published.
 
 ---
 
@@ -83,5 +83,5 @@ Everything is MIT-licensed and ready to reproduce:
 - Offline `MiniMax-H3 + pi-H3 1.5` Hadamard-256 `INT8 ConvRot` pre-merger (with the critical `[value,gate]↔[gate,value]` fc1 swap!)
 - Modal `@app.server` RTX PRO 6000 template w/ GPU Memory Snapshot + minimal FastAPI Studio UI
 
-Repo: <GITHUB_URL>
+Repo: https://github.com/Lomchat/minimax-h3-fast-cpp
 Upstream PRs for `leejet/stable-diffusion.cpp` incoming!

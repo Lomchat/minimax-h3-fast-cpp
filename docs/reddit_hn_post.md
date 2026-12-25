@@ -43,5 +43,5 @@ I also implemented a native `cuBLASLt` SM120a **NVFP4** (`CUDA_R_4F_E2M1` + `SfK
 
 I'm including the full SM120a NVFP4 code and post-mortem in the repo in case anyone wants to wire it into CUTLASS 4.x fused epilogues or test it on 20–30 step models.
 
-**Repo (MIT)**: `<GITHUB_URL>`
+**Repo (MIT)**: `https://github.com/Lomchat/minimax-h3-fast-cpp`
 Contains all 3 verified conflict-free patches, the offline Hadamard-256 `INT8 ConvRot` pre-merger (with the `[value,gate] → [gate,value]` fc1 swap!), the Modal serverless builder & GPU snapshot worker, and a lightweight FastAPI UI. Happy to answer any CUDA / `ggml` / `stable-diffusion.cpp` questions!
