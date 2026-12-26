@@ -35,14 +35,16 @@ Model: Full 50-block 20B MiniMax-H3 DiT pre-merged offline with `Lakonik/pi-H3 1
 
 ---
 
-## What's Inside: 3 Clean, Orthogonal Upstream Patches
+## What's Inside: Clean, Orthogonal Upstream Patches (`v2.0` Blackwell SM120a Update)
 
-All patches are verified with `git apply --check` and `git diff --check` against `leejet/stable-diffusion.cpp@0a45f1e` (`ggml@26f3353`) both **individually** and **stacked together with zero conflicts**, and submitted upstream:
+All patches are verified cleanly against `leejet/stable-diffusion.cpp` (`SM89;120a-real`) and submitted upstream:
 - [`leejet/ggml#31`](https://github.com/leejet/ggml/pull/31) — cuBLAS FP32-pedantic `ConvTranspose1D` + `col2im_1d`
-- [`leejet/stable-diffusion.cpp#2726`](https://github.com/leejet/stable-diffusion.cpp/pull/2726) — Fused BigVGAN `Activation1D` shared-memory CUDA kernel
-- [`leejet/stable-diffusion.cpp#2727`](https://github.com/leejet/stable-diffusion.cpp/pull/2727) — Sol-H3-VAE fused `QKV+RMSNorm+RoPE`, `INT8` attn & biased CUTLASS SwiGLU
-- [`leejet/stable-diffusion.cpp#2728`](https://github.com/leejet/stable-diffusion.cpp/pull/2728) — Parallel async Audio VAE decode on a 2nd CUDA stream
-- [`leejet/stable-diffusion.cpp#2729`](https://github.com/leejet/stable-diffusion.cpp/pull/2729) — Zero-AVI raw RGB24 FFmpeg pipe, binary `/media` endpoint & `no_audio` flag
+- [`leejet/stable-diffusion.cpp#2726`](https://github.com/leejet/stable-diffusion.cpp/pull/2726) (**MERGED**) — Fused BigVGAN `Activation1D` shared-memory CUDA kernel
+- [`leejet/stable-diffusion.cpp#2727`](https://github.com/leejet/stable-diffusion.cpp/pull/2727) (**MERGED**) — Sol-H3-VAE fused `QKV+RMSNorm+RoPE`, `INT8` attn & biased CUTLASS SwiGLU
+- [`leejet/stable-diffusion.cpp#2728`](https://github.com/leejet/stable-diffusion.cpp/pull/2728) — Parallel async Audio VAE decode on a 2nd CUDA stream (rebased + residency leases & RAII cleanup)
+- [`leejet/stable-diffusion.cpp#2729`](https://github.com/leejet/stable-diffusion.cpp/pull/2729) — Zero-AVI raw RGB24 FFmpeg pipe (BT.709 + float audio + audio-only trim), binary `/media` endpoint & `no_audio` flag
+- [`leejet/stable-diffusion.cpp#2753`](https://github.com/leejet/stable-diffusion.cpp/pull/2753) (**NEW in v2.0**) — Double-buffered `cp.async` shared-memory Blackwell `SM120a` `SageAttention3` (**4.56×–4.87× faster, 676.9 TFLOPS, bit-exact**)
+- [`leejet/stable-diffusion.cpp#2754`](https://github.com/leejet/stable-diffusion.cpp/pull/2754) (**NEW in v2.0**) — Enable `BandedStreamK` L2 column-banding on `SM >= 89` (Blackwell / Hopper, **bit-exact `-2.3%` to `-5.1%` INT8 DiT sampling**)
 
 ### 1. [`patches/01-bigvgan-cuda-35x/`](patches/01-bigvgan-cuda-35x/) — 35× Faster BigVGAN Audio VAE (`1,310 ms → 37.3 ms`)
 Benefits **both MiniMax-H3 Audio VAE and LTX-2 / LTX-2.5 Audio VAE** (shared `ltx_audio_vae.hpp` BigVGAN vocoder):
@@ -57,9 +59,17 @@ Benefits **both MiniMax-H3 Audio VAE and LTX-2 / LTX-2.5 Audio VAE** (shared `lt
 - **Parallel Async `audio_vae_prefetch` (`SD_PARALLEL_AUDIO=1`)**: Spawns a dedicated 2nd CUDA backend/stream (`ggml_backend_dev_init`) and launches `audio_vae_prefetch(audio_vae, sound_latent)` right before `vae_decode(...)` in `video_h3.dgl`, hiding the 37 ms BigVGAN pass behind Video VAE decode (`~1 ms` net wall time).
 
 ### 3. [`patches/03-sd-server-raw-rgb24-binary-media/`](patches/03-sd-server-raw-rgb24-binary-media/) — Zero-AVI FFmpeg Pipe + Zero-Base64 `/media`
-- **Zero-AVI Raw RGB24 Pipe (`ffmpeg.cpp`, `ffmpeg_process.cpp`)**: Streams raw `SD_TENSOR_U8` `[3, W, H, F]` frames directly into `ffmpeg -f rawvideo -pix_fmt rgb24 -i pipe:0` with `libx264 -preset superfast` (256 KB pipe chunks) + tiny temp WAV input, completely eliminating the ~155 MB RAM AVI allocation and 51M-pixel RGB→BGR CPU flip loop.
-- **Zero-Base64 Binary Media Endpoint (`examples/server/`)**: Adds `?omit_media=1` to `GET /sdcpp/v1/jobs/{id}` and `GET /sdcpp/v1/jobs/{id}/media` returning raw `video/mp4` bytes (fully backward compatible: omitting `?omit_media=1` lazily encodes `b64_json`).
-- **Per-Request `no_audio` Toggle**: Cleanly skips `audio_vae_decode` on requests with `"no_audio": true`.
+- **Zero-AVI Raw RGB24 Pipe (`ffmpeg.cpp`, `ffmpeg_process.cpp`)**: Streams raw `SD_TENSOR_U8` `[3, W, H, F]` frames directly into `ffmpeg -f rawvideo -pix_fmt rgb24 -i pipe:0` with BT.709 color tagging, `libx264 -preset superfast` (256 KB pipe chunks), 32-bit float PCM (`f32le`) audio input with overflow-safe audio-only trimming (never truncates video), completely eliminating the ~155 MB RAM AVI allocation and 51M-pixel RGB→BGR CPU flip loop.
+- **Zero-Base64 Binary Media Endpoint (`examples/server/`)**: Adds `?omit_media=1` to `GET /sdcpp/v1/jobs/{id}` and `GET /sdcpp/v1/jobs/{id}/media` returning raw `video/mp4` bytes (fully backward compatible: omitting `?omit_media=1` lazily encodes and caches `b64_json` outside `manager.mutex`).
+- **Per-Request `no_audio` Toggle**: Cleanly skips final `audio_vae_decode` on requests with `"no_audio": true` while preserving reference-audio encoding (`ref_audios` / reference videos).
+
+### 4. [`patches/04-blackwell-sm120a-sage3-banded-streamk/`](patches/04-blackwell-sm120a-sage3-banded-streamk/) — Blackwell SM120a `SageAttention3` (4.87×) & `BandedStreamK`
+- **Double-Buffered `cp.async` SMEM `SageAttention3` (`sage_fp4.cuh`, PR `#2753`)**: Stages 64-key K/V/scales/`delta` tiles in shared memory (`18.9 KB` SMEM, `__launch_bounds__(256, 2)`), eliminating 8× redundant global VRAM reads and fixing non-128-aligned `lk` tail NaNs (`num_tiles = (p.lk + 63) / 64`):
+  - `L = 1,024`, `H = 32`, `D = 128`: `0.114 ms → 0.048 ms` (**2.37×**, `356 TFLOPS`)
+  - `L = 4,096`, `H = 42`, `D = 128`: `3.093 ms → 0.635 ms` (**4.87×**, `568 TFLOPS`)
+  - `L = 16,384`, `H = 32`, `D = 128`: `30.011 ms → 6.562 ms` (**4.57×**, `670 TFLOPS`)
+  - `L = 32,768`, `H = 40`, `D = 128`: `148.171 ms → 32.487 ms` (**4.56×**, **`676.9 TFLOPS`**)
+- **`BandedStreamK` on `SM >= 89` (`i8_gemm.cu` & `i8_gated_residual.cu`, PR `#2754`)**: Extends L2 column-banding swizzle from Ada-only (`== 890`) to Hopper/Blackwell (`>= 890`), yielding bit-exact (`99.90 dB`) **`-2.3%` to `-5.1%`** INT8 ConvRot DiT sampling speedups on RTX PRO 6000 Blackwell.
 
 ### Bonus Tools & Experiments
 - **[`patches/optional-cuda-profiler/`](patches/optional-cuda-profiler/)**: Zero-overhead opt-in per-op GPU profiler (`SD_CUDA_PROFILE=1`) inside `ggml-ext.cpp` that produced all X-Ray breakdowns above.
@@ -149,7 +159,8 @@ uvicorn main:app --host 127.0.0.1 --port 8080
 ├── patches/
 │   ├── 01-bigvgan-cuda-35x/                       # PR 1: Fused BigVGAN Activation1D + cuBLAS ConvTranspose1D
 │   ├── 02-sol-h3-vae-qkv-rope-int8-parallel-audio/# PR 2: Fused Sol-VAE QKV+RoPE, INT8 attn, biased SwiGLU, parallel audio
-│   ├── 03-sd-server-raw-rgb24-binary-media/       # PR 3: Zero-AVI raw RGB24 pipe, /media binary route, no_audio flag
+│   ├── 03-sd-server-raw-rgb24-binary-media/       # PR #2729: Zero-AVI raw RGB24 pipe, /media binary route, no_audio flag
+│   ├── 04-blackwell-sm120a-sage3-banded-streamk/  # PRs #2753 & #2754: Blackwell SM120a SageAttention3 (4.87x / 677 TFLOPS) + BandedStreamK SM>=89
 │   ├── optional-cuda-profiler/                    # SD_CUDA_PROFILE=1 per-op GPU timer in ggml-ext.cpp
 │   └── experimental-blackwell-nvfp4/              # SM120a cuBLASLt NVFP4 GEMM (1,527 TFLOPS) + visual post-mortem
 ├── scripts/

@@ -1,5 +1,5 @@
 diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
-index 668b587..2d1ed7f 100644
+index 668b587..a7d3909 100644
 --- a/examples/server/async_jobs.cpp
 +++ b/examples/server/async_jobs.cpp
 @@ -2,6 +2,8 @@
@@ -11,24 +11,38 @@ index 668b587..2d1ed7f 100644
  #include <algorithm>
  #include <chrono>
  #include <cwctype>
-@@ -279,6 +281,7 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
+@@ -278,7 +280,11 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
+     job.completed_at = unix_timestamp_now_ms();
      job.result_images_b64.clear();
      job.result_generation_info = nullptr;
-     job.result_media_b64.clear();
-+    job.result_media_bytes.clear();
+-    job.result_media_b64.clear();
++    {
++        std::lock_guard<std::mutex> b64_lock(job.result_media_b64_mutex);
++        job.result_media_b64.clear();
++    }
++    job.result_media_bytes.reset();
      job.result_media_mime_type.clear();
      job.result_frame_count = 0;
      job.result_fps         = 0;
-@@ -288,7 +291,7 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
+@@ -288,7 +294,16 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
      return true;
  }
  
 -json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job) {
++std::string get_or_encode_job_media_b64(const AsyncGenerationJob& job) {
++    auto bytes = job.result_media_bytes;
++    std::lock_guard<std::mutex> lock(job.result_media_b64_mutex);
++    if (job.result_media_b64.empty() && bytes && !bytes->empty()) {
++        job.result_media_b64 = base64_encode(*bytes);
++    }
++    return job.result_media_b64;
++}
++
 +json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job, bool omit_media) {
      json result;
      result["id"]               = job.id;
      result["kind"]             = async_job_kind_name(job.kind);
-@@ -339,14 +342,18 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
+@@ -339,14 +354,18 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
          } else if (job.kind == AsyncJobKind::DglDownload) {
              result["result"] = {{"paths", job.download_paths}};
          } else if (job.kind == AsyncJobKind::VidGen) {
@@ -39,17 +53,17 @@ index 668b587..2d1ed7f 100644
                  {"fps", job.result_fps},
                  {"frame_count", job.result_frame_count},
 -                {"b64_json", job.result_media_b64},
-+                {"media_size", job.result_media_bytes.size()},
++                {"media_size", job.result_media_bytes ? job.result_media_bytes->size() : 0},
                  {"generation_info", job.result_generation_info},
              };
 +            if (!omit_media) {
-+                vid_res["b64_json"] = !job.result_media_b64.empty() ? job.result_media_b64 : base64_encode(job.result_media_bytes);
++                vid_res["b64_json"] = get_or_encode_job_media_b64(job);
 +            }
 +            result["result"] = std::move(vid_res);
          } else {
              json images = json::array();
              for (size_t i = 0; i < job.result_images_b64.size(); ++i) {
-@@ -485,7 +492,7 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+@@ -485,7 +504,7 @@ bool execute_img_gen_job(ServerRuntime& runtime,
  
  bool execute_vid_gen_job(ServerRuntime& runtime,
                           AsyncGenerationJob& job,
@@ -58,7 +72,7 @@ index 668b587..2d1ed7f 100644
                           std::string& output_media_mime_type,
                           int& output_frame_count,
                           int& output_fps,
-@@ -510,6 +517,10 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
+@@ -510,6 +529,10 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
          }
          PromptImageCallbackGuard prompt_images(runtime.sd_ctx, job.vid_gen.gen_params);
          JobCancellationMonitor cancellation(runtime.sd_ctx, job);
@@ -69,7 +83,7 @@ index 668b587..2d1ed7f 100644
          sd_result_t* generated = nullptr;
          if (generate_sd_video(runtime.sd_ctx, params, &generated)) {
              output_fps      = sd_result_get_fps(generated);
-@@ -549,7 +560,7 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
+@@ -549,7 +572,7 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
          return false;
      }
  
@@ -78,7 +92,7 @@ index 668b587..2d1ed7f 100644
      output_frame_count = num_results;
      return true;
  }
-@@ -949,7 +960,7 @@ void async_job_worker(ServerRuntime& runtime) {
+@@ -949,7 +972,7 @@ void async_job_worker(ServerRuntime& runtime) {
  
          std::vector<std::string> output_images;
          json output_info;
@@ -87,7 +101,7 @@ index 668b587..2d1ed7f 100644
          std::string output_media_mime_type;
          int output_frame_count = 0;
          int output_fps         = 0;
-@@ -963,7 +974,7 @@ void async_job_worker(ServerRuntime& runtime) {
+@@ -963,7 +986,7 @@ void async_job_worker(ServerRuntime& runtime) {
          } else if (job->kind == AsyncJobKind::VidGen) {
              ok = execute_vid_gen_job(runtime,
                                       *job,
@@ -96,46 +110,60 @@ index 668b587..2d1ed7f 100644
                                       output_media_mime_type,
                                       output_frame_count,
                                       output_fps,
-@@ -998,7 +1009,8 @@ void async_job_worker(ServerRuntime& runtime) {
+@@ -998,7 +1021,13 @@ void async_job_worker(ServerRuntime& runtime) {
                  job->status                 = AsyncJobStatus::Completed;
                  job->result_images_b64      = std::move(output_images);
                  job->result_generation_info = std::move(output_info);
 -                job->result_media_b64       = std::move(output_media_b64);
-+                job->result_media_b64.clear();
-+                job->result_media_bytes     = std::move(output_media_bytes);
++                {
++                    std::lock_guard<std::mutex> b64_lock(job->result_media_b64_mutex);
++                    job->result_media_b64.clear();
++                }
++                job->result_media_bytes     = output_media_bytes.empty()
++                                                  ? nullptr
++                                                  : std::make_shared<const std::vector<uint8_t>>(std::move(output_media_bytes));
                  job->result_media_mime_type = std::move(output_media_mime_type);
                  job->result_frame_count     = output_frame_count;
                  job->result_fps             = output_fps;
-@@ -1012,6 +1024,7 @@ void async_job_worker(ServerRuntime& runtime) {
+@@ -1011,7 +1040,11 @@ void async_job_worker(ServerRuntime& runtime) {
+                 job->error_message = error_message.empty() ? "unknown generation error" : error_message;
                  job->result_images_b64.clear();
                  job->result_generation_info = nullptr;
-                 job->result_media_b64.clear();
-+                job->result_media_bytes.clear();
+-                job->result_media_b64.clear();
++                {
++                    std::lock_guard<std::mutex> b64_lock(job->result_media_b64_mutex);
++                    job->result_media_b64.clear();
++                }
++                job->result_media_bytes.reset();
                  job->result_media_mime_type.clear();
                  job->result_frame_count = 0;
                  job->result_fps         = 0;
 diff --git a/examples/server/async_jobs.h b/examples/server/async_jobs.h
-index 8355573..b28f5c5 100644
+index 8355573..5ad1ccd 100644
 --- a/examples/server/async_jobs.h
 +++ b/examples/server/async_jobs.h
-@@ -80,6 +80,7 @@ struct AsyncGenerationJob {
+@@ -79,7 +79,9 @@ struct AsyncGenerationJob {
+     DGLModelSources::Reservation download_reservation;
      std::vector<std::string> result_images_b64;
      json result_generation_info;
-     std::string result_media_b64;
-+    std::vector<uint8_t> result_media_bytes;
+-    std::string result_media_b64;
++    mutable std::mutex result_media_b64_mutex;
++    mutable std::string result_media_b64;
++    std::shared_ptr<const std::vector<uint8_t>> result_media_bytes;
      std::string result_media_mime_type;
      int result_frame_count = 0;
      int result_fps         = 0;
-@@ -119,7 +120,7 @@ void purge_expired_jobs(AsyncJobManager& manager);
+@@ -119,7 +121,8 @@ void purge_expired_jobs(AsyncJobManager& manager);
  size_t count_pending_jobs(const AsyncJobManager& manager);
  std::string make_async_job_id(AsyncJobManager& manager);
  bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job);
 -json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job);
 +json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job, bool omit_media = false);
++std::string get_or_encode_job_media_b64(const AsyncGenerationJob& job);
  bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message);
  bool decode_native_job_control_video(ServerRuntime& runtime,
                                       AsyncGenerationJob& job,
-@@ -132,7 +133,7 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+@@ -132,7 +135,7 @@ bool execute_img_gen_job(ServerRuntime& runtime,
                           std::string& error_message);
  bool execute_vid_gen_job(ServerRuntime& runtime,
                           AsyncGenerationJob& job,
@@ -145,10 +173,10 @@ index 8355573..b28f5c5 100644
                           int& output_frame_count,
                           int& output_fps,
 diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
-index 54a039b..563f036 100644
+index c0608de..b369bbd 100644
 --- a/examples/server/routes_sdcpp.cpp
 +++ b/examples/server/routes_sdcpp.cpp
-@@ -453,6 +453,7 @@ static bool parse_vid_gen_request(const json& body,
+@@ -454,6 +454,7 @@ static bool parse_vid_gen_request(const json& body,
      }
      request.preview_mode     = body.value("preview", std::string("none"));
      request.preview_interval = body.value("preview_interval", 1);
@@ -156,44 +184,153 @@ index 54a039b..563f036 100644
      // Intentionally disable prompt-embedded LoRA tag parsing for server APIs.
      if (!request.gen_params.resolve_and_validate(VID_GEN, "", runtime.ctx_params->hires_upscalers_dir, true)) {
          error_message = "invalid generation parameters";
-@@ -612,8 +613,31 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
-             return;
-         }
- 
-+        const bool omit_media = req.has_param("omit_media") && req.get_param_value("omit_media") == "1";
-+        res.status            = 200;
-+        res.set_content(make_async_job_json(manager, *it->second, omit_media).dump(), "application/json");
-+    });
+@@ -597,57 +598,104 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
+     routes.get(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+))", [runtime](const httplib::Request& req, httplib::Response& res) {
+         res.set_header("Cache-Control", "no-store");
+         AsyncJobManager& manager = *runtime->async_job_manager;
+-        std::lock_guard<std::mutex> lock(manager.mutex);
+-        purge_expired_jobs(manager);
+-
+-        std::string job_id = req.matches[1];
+-        auto it            = manager.jobs.find(job_id);
+-        if (it == manager.jobs.end()) {
+-            if (manager.expired_jobs.find(job_id) != manager.expired_jobs.end()) {
+-                res.status = 410;
+-                res.set_content(R"({"error":"job expired"})", "application/json");
+-            } else {
+-                res.status = 404;
+-                res.set_content(R"({"error":"job not found"})", "application/json");
++        const bool omit_media    = req.has_param("omit_media") && req.get_param_value("omit_media") == "1";
++        json payload;
++        std::shared_ptr<AsyncGenerationJob> completed_vid_job;
++        {
++            std::lock_guard<std::mutex> lock(manager.mutex);
++            purge_expired_jobs(manager);
 +
++            std::string job_id = req.matches[1];
++            auto it            = manager.jobs.find(job_id);
++            if (it == manager.jobs.end()) {
++                if (manager.expired_jobs.find(job_id) != manager.expired_jobs.end()) {
++                    res.status = 410;
++                    res.set_content(R"({"error":"job expired"})", "application/json");
++                } else {
++                    res.status = 404;
++                    res.set_content(R"({"error":"job not found"})", "application/json");
++                }
++                return;
+             }
+-            return;
+-        }
+ 
++            // Always defer base64 encoding until after manager.mutex is released.
++            payload = make_async_job_json(manager, *it->second, true);
++            if (!omit_media && it->second->kind == AsyncJobKind::VidGen && it->second->status == AsyncJobStatus::Completed) {
++                completed_vid_job = it->second;
++            }
++        }
++        if (completed_vid_job) {
++            payload["result"]["b64_json"] = get_or_encode_job_media_b64(*completed_vid_job);
++        }
+         res.status = 200;
+-        res.set_content(make_async_job_json(manager, *it->second).dump(), "application/json");
++        res.set_content(payload.dump(), "application/json");
+     });
+ 
+-    routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/cancel)", [runtime](const httplib::Request& req, httplib::Response& res) {
 +    routes.get(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/media)", [runtime](const httplib::Request& req, httplib::Response& res) {
-+        res.set_header("Cache-Control", "no-store");
-+        AsyncJobManager& manager = *runtime->async_job_manager;
-+        std::vector<uint8_t> bytes;
+         res.set_header("Cache-Control", "no-store");
+         AsyncJobManager& manager = *runtime->async_job_manager;
+-        std::lock_guard<std::mutex> lock(manager.mutex);
+-        purge_expired_jobs(manager);
+-
+-        std::string job_id = req.matches[1];
+-        auto it            = manager.jobs.find(job_id);
+-        if (it == manager.jobs.end()) {
+-            if (manager.expired_jobs.find(job_id) != manager.expired_jobs.end()) {
+-                res.status = 410;
+-                res.set_content(R"({"error":"job expired"})", "application/json");
+-            } else {
++        std::shared_ptr<const std::vector<uint8_t>> bytes;
 +        std::string mime;
 +        {
 +            std::lock_guard<std::mutex> lock(manager.mutex);
 +            purge_expired_jobs(manager);
 +            std::string job_id = req.matches[1];
 +            auto it            = manager.jobs.find(job_id);
-+            if (it == manager.jobs.end() || it->second->status != AsyncJobStatus::Completed || it->second->result_media_bytes.empty()) {
-+                res.status = 404;
++            if (it == manager.jobs.end() || it->second->status != AsyncJobStatus::Completed ||
++                !it->second->result_media_bytes || it->second->result_media_bytes->empty()) {
+                 res.status = 404;
+-                res.set_content(R"({"error":"job not found"})", "application/json");
 +                res.set_content(R"({"error":"media not found"})", "application/json");
 +                return;
-+            }
+             }
+-            return;
 +            bytes = it->second->result_media_bytes;
 +            mime  = it->second->result_media_mime_type.empty() ? "video/mp4" : it->second->result_media_mime_type;
+         }
++        res.status = 200;
++        res.set_content(reinterpret_cast<const char*>(bytes->data()), bytes->size(), mime);
++    });
++
++    routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/cancel)", [runtime](const httplib::Request& req, httplib::Response& res) {
++        res.set_header("Cache-Control", "no-store");
++        AsyncJobManager& manager = *runtime->async_job_manager;
++        json payload;
++        std::shared_ptr<AsyncGenerationJob> completed_vid_job;
++        {
++            std::lock_guard<std::mutex> lock(manager.mutex);
++            purge_expired_jobs(manager);
+ 
+-        auto& job = *it->second;
+-        if (job.status == AsyncJobStatus::Queued) {
+-            if (!cancel_queued_job(manager, job)) {
+-                res.status = 409;
+-                res.set_content(R"({"error":"job queue state changed before cancellation"})", "application/json");
++            std::string job_id = req.matches[1];
++            auto it            = manager.jobs.find(job_id);
++            if (it == manager.jobs.end()) {
++                if (manager.expired_jobs.find(job_id) != manager.expired_jobs.end()) {
++                    res.status = 410;
++                    res.set_content(R"({"error":"job expired"})", "application/json");
++                } else {
++                    res.status = 404;
++                    res.set_content(R"({"error":"job not found"})", "application/json");
++                }
+                 return;
+             }
+-        } else if (job.status == AsyncJobStatus::Generating) {
+-            job.cancel_requested.store(true);
+-        }
+ 
++            auto& job = *it->second;
++            if (job.status == AsyncJobStatus::Queued) {
++                if (!cancel_queued_job(manager, job)) {
++                    res.status = 409;
++                    res.set_content(R"({"error":"job queue state changed before cancellation"})", "application/json");
++                    return;
++                }
++            } else if (job.status == AsyncJobStatus::Generating) {
++                job.cancel_requested.store(true);
++            }
++
++            payload = make_async_job_json(manager, job, true);
++            if (job.kind == AsyncJobKind::VidGen && job.status == AsyncJobStatus::Completed) {
++                completed_vid_job = it->second;
++            }
++        }
++        if (completed_vid_job) {
++            payload["result"]["b64_json"] = get_or_encode_job_media_b64(*completed_vid_job);
 +        }
          res.status = 200;
--        res.set_content(make_async_job_json(manager, *it->second).dump(), "application/json");
-+        res.set_content(reinterpret_cast<const char*>(bytes.data()), bytes.size(), mime);
+-        res.set_content(make_async_job_json(manager, job).dump(), "application/json");
++        res.set_content(payload.dump(), "application/json");
      });
- 
-     routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/cancel)", [runtime](const httplib::Request& req, httplib::Response& res) {
+ }
 diff --git a/examples/server/runtime.h b/examples/server/runtime.h
-index b5201a7..b668a6a 100644
+index b6d75a9..abb9520 100644
 --- a/examples/server/runtime.h
 +++ b/examples/server/runtime.h
-@@ -133,6 +133,7 @@ struct VidGenJobRequest {
+@@ -138,6 +138,7 @@ struct VidGenJobRequest {
      int output_compression    = 100;
      std::string preview_mode  = "none";
      int preview_interval      = 1;
@@ -201,43 +338,112 @@ index b5201a7..b668a6a 100644
  
      SDOptPtr to_video_opt() { return gen_params.to_video_opt(); }
  };
+diff --git a/src/api/generation_h3.cpp b/src/api/generation_h3.cpp
+index 766c2ec..3770c4f 100644
+--- a/src/api/generation_h3.cpp
++++ b/src/api/generation_h3.cpp
+@@ -17,7 +17,7 @@ namespace sd::api {
+         const auto audios           = bound_audios(request.options, "ref_audios");
+         const bool references       = !images.empty() || !videos.empty() || !audios.empty();
+         const bool audio_references = !audios.empty() || std::any_of(videos.begin(), videos.end(), [](const sd_video_t& video) { return video.audio.data != nullptr; });
+-        if (audio_references && !request.flags.at("decode_audio").get<bool>())
++        if (audio_references && !request.flags.at("has_audio_vae").get<bool>())
+             throw dgl::Error(SD_STATUS_LOAD_FAILED, "MiniMax-H3 audio references require audio VAE weights");
+         if (references && (!first.empty() || !last.empty()))
+             throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "MiniMax-H3 references and start/end keyframes cannot be combined");
 diff --git a/src/api/generation_video.cpp b/src/api/generation_video.cpp
-index 8e4a963..f29d481 100644
+index 8e4a963..ab54dc6 100644
 --- a/src/api/generation_video.cpp
 +++ b/src/api/generation_video.cpp
-@@ -1,10 +1,16 @@
+@@ -1,10 +1,17 @@
  #include "api/generation_program.h"
-+#include "stable-diffusion.h"
  
  #include <algorithm>
++#include <atomic>
  #include <cmath>
  
  #include "model/vae/audio_geometry.hpp"
  
-+static thread_local bool g_sd_h3_skip_audio_decode = false;
++static std::atomic<bool> g_sd_h3_skip_audio_decode{false};
++
 +extern "C" SD_API void sd_h3_set_skip_audio_decode(bool skip) {
-+    g_sd_h3_skip_audio_decode = skip;
++    g_sd_h3_skip_audio_decode.store(skip, std::memory_order_relaxed);
 +}
 +
  namespace sd::api {
      static void predictor_option(GenerationTemplate& request, const std::string& option) {
          request.fields["predictor_options"] += option;
-@@ -43,7 +49,9 @@ namespace sd::api {
+@@ -43,8 +50,16 @@ namespace sd::api {
          auto path            = text(settings.audio_vae_path);
          if (path.empty())
              path = request.context.model.embedded_audio_vae;
 -        request.flags["decode_audio"] = !path.empty();
-+        request.flags["decode_audio"] = !path.empty() && !g_sd_h3_skip_audio_decode;
-+        if (g_sd_h3_skip_audio_decode)
-+            path.clear();
-         if (!path.empty())
+-        if (!path.empty())
++        const bool has_audio_vae = !path.empty();
++        const bool skip_decode   = g_sd_h3_skip_audio_decode.load(std::memory_order_relaxed);
++        const auto ref_audios    = bound_audios(request.options, "ref_audios");
++        const auto ref_videos    = bound_videos(request.options, "ref_videos");
++        const bool audio_refs    = !ref_audios.empty() || std::any_of(ref_videos.begin(), ref_videos.end(), [](const sd_video_t& video) { return video.audio.data != nullptr; });
++        const bool load_audio    = has_audio_vae && (!skip_decode || audio_refs);
++        request.flags["has_audio_vae"]  = has_audio_vae;
++        request.flags["load_audio_vae"] = load_audio;
++        request.flags["decode_audio"]   = has_audio_vae && !skip_decode;
++        if (load_audio)
              request.values["audio_vae_path"] = path;
          else
+             request.values["empty_audio_shape"] = sd::vae::audio_latent_shape(request.definition.version, request.values.at("frames").get<int>(), request.values.at("fps").get<int>());
+diff --git a/src/api/templates/video_h3.dgl b/src/api/templates/video_h3.dgl
+index db9a360..e5eb714 100644
+--- a/src/api/templates/video_h3.dgl
++++ b/src/api/templates/video_h3.dgl
+@@ -21,7 +21,7 @@ fn main({{inputs}}) {
+ {% if flags.last %}
+     last_frame_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(last_frame, width, height, mode = "nearest"), channels = 3), axis = 2)
+ {% endif %}
+-{% if flags.decode_audio %}
++{% if flags.load_audio_vae %}
+     audio_vae = load_audio_vae(audio_vae_path{{audio_vae_options}})
+     audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
+ {% else %}
+diff --git a/src/api/templates/video_hires.dgl b/src/api/templates/video_hires.dgl
+index 73a4da6..f9be1f3 100644
+--- a/src/api/templates/video_hires.dgl
++++ b/src/api/templates/video_hires.dgl
+@@ -19,7 +19,7 @@
+     hires_width = hires_video_shape[0] * hires_vae_scale
+     hires_height = hires_video_shape[1] * hires_vae_scale
+     hires_frames = (hires_video_shape[2] - 1) * 8 + 1
+-{% if flags.decode_audio %}
++{% if flags.load_audio_vae %}
+     hires_audio_shape = audio_latent_shape(audio_vae, frames = hires_frames, fps = fps)
+ {% else %}
+     hires_audio_shape = [16, math::ceil(hires_frames * 25 / fps), 8, 1]
+diff --git a/src/api/templates/video_ltx.dgl b/src/api/templates/video_ltx.dgl
+index 6735fea..677391b 100644
+--- a/src/api/templates/video_ltx.dgl
++++ b/src/api/templates/video_ltx.dgl
+@@ -43,7 +43,7 @@ fn main({{inputs}}) {
+     mask_conditioned = mask_first
+ {% endif %}
+ {% endif %}
+-{% if flags.decode_audio %}
++{% if flags.load_audio_vae %}
+     audio_vae = load_audio_vae(audio_vae_path{{audio_vae_options}})
+     audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
+ {% else %}
 diff --git a/src/dgl/ops/ffmpeg.cpp b/src/dgl/ops/ffmpeg.cpp
-index 0f358c7..e35da42 100644
+index c12c990..5123bcc 100644
 --- a/src/dgl/ops/ffmpeg.cpp
 +++ b/src/dgl/ops/ffmpeg.cpp
-@@ -76,6 +76,12 @@ namespace sd::dgl::ops {
+@@ -5,6 +5,7 @@
+ #include <cstring>
+ #include <fstream>
+ #include <memory>
++#include <numeric>
+ #include <optional>
+ #include <random>
+ 
+@@ -76,6 +77,12 @@ namespace sd::dgl::ops {
                  throw std::runtime_error("cannot write FFmpeg temporary input");
          }
  
@@ -250,90 +456,122 @@ index 0f358c7..e35da42 100644
          void write(MediaInput& input) const {
              std::ofstream file(path_, std::ios::binary);
              if (!file)
-@@ -248,9 +254,69 @@ namespace sd::dgl::ops {
+@@ -247,7 +254,98 @@ namespace sd::dgl::ops {
+     }
  
      std::vector<uint8_t> encode_video_with_ffmpeg(const sd_tensor_t& frames, const VideoSaveOptions& options, const std::string& format, const std::filesystem::path* path) {
-         const bool audio = options.audio.samples && options.audio.samples->bytes;
--        auto args        = ffmpeg_args();
-+        const auto crf   = std::to_string(40 - options.quality * 22 / 100);
+-        const bool audio = options.audio.samples && options.audio.samples->bytes;
 +        if (!ffmpeg_available(true))
 +            throw UnsupportedMedia("video output format '" + format + "' requires FFmpeg");
 +
-+        // Zero-AVI-copy raw RGB24 pipe path for MP4: skips intermediate AVI buffer allocation and RGB->BGR loop.
-+        const auto& fshape = frames.shape();
-+        if (format == "mp4" && frames.type == SD_TENSOR_U8 && fshape.size() == 4 && fshape[0] == 3) {
-+            const int64_t width  = fshape[1];
-+            const int64_t height = fshape[2];
-+            const auto fps_str   = std::to_string(options.fps_num > 0 ? options.fps_num : 24) + "/" +
-+                                   std::to_string(options.fps_den > 0 ? options.fps_den : 1);
-+            auto args = ffmpeg_args();
-+            args.insert(args.end(), {
-+                "-f", "rawvideo", "-pix_fmt", "rgb24",
-+                "-s", std::to_string(width) + "x" + std::to_string(height),
-+                "-r", fps_str,
-+                "-i", "pipe:0",
-+            });
-+            int next_input = 1;
-+            int audio_idx  = -1;
-+            int meta_idx   = -1;
-+            std::optional<TemporaryMediaInput> audio_tmp;
-+            std::optional<TemporaryMediaInput> metadata;
-+            if (audio) {
-+                audio_tmp.emplace("audio.wav");
-+                audio_tmp->write_bytes(encode_wav(*options.audio.samples, options.audio.sample_rate, true));
-+                args.insert(args.end(), {"-i", audio_tmp->path()});
-+                audio_idx = next_input++;
++        const bool has_audio = options.audio.samples && options.audio.samples->bytes;
++        const auto crf       = std::to_string(40 - options.quality * 22 / 100);
++        // By default FFmpeg converts RGB with BT.601 and leaves the stream unlabeled, so players guess the colors.
++        const std::string colors = "scale=out_color_matrix=bt709:out_range=tv,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709";
++
++        // Fast path for MP4: pipe raw contiguous RGB24 frames directly to FFmpeg, skipping the
++        // intermediate BGR24 AVI allocation + memcpy (~200-350 MB saved on 5s 480p-720p videos).
++        if (format == "mp4" && frames.type == SD_TENSOR_U8 && frames.shape().size() == 4 && frames.shape()[0] == 3 && frames.bytes > 0) {
++            validate_video_frames(frames);
++            const auto width       = int64_t(frames.shape()[1]);
++            const auto height      = int64_t(frames.shape()[2]);
++            const auto frame_count = size_t(frames.shape()[3]);
++            const auto expected    = size_t(3) * size_t(width) * size_t(height) * frame_count;
++            if (frames.bytes == expected) {
++                const auto divisor = std::gcd(options.fps_num, options.fps_den);
++                const auto fps_num = options.fps_num / divisor;
++                const auto fps_den = options.fps_den / divisor;
++                const std::string fps_str = fps_den == 1 ? std::to_string(fps_num) : (std::to_string(fps_num) + "/" + std::to_string(fps_den));
++
++                auto args = ffmpeg_args();
++                args.insert(args.end(), {
++                    "-f", "rawvideo",
++                    "-pixel_format", "rgb24",
++                    "-video_size", std::to_string(width) + "x" + std::to_string(height),
++                    "-framerate", fps_str,
++                    "-i", "pipe:0",
++                });
++
++                int next_input = 1;
++                int audio_idx  = -1;
++                std::optional<TemporaryMediaInput> audio_tmp;
++                if (has_audio) {
++                    auto view = audio_view(*options.audio.samples, options.audio.sample_rate);
++                    if (options.trim_audio && view.data) {
++                        // Trim only the audio track to video duration (never truncate video if audio is shorter),
++                        // matching write_avi's overflow-safe check.
++                        const auto duration  = uint64_t(frame_count) * uint64_t(fps_den);
++                        const auto track_end = view.sample_count * uint64_t(fps_num);
++                        if (duration <= (track_end - 1) / view.sample_rate)
++                            view.sample_count = duration * view.sample_rate / uint64_t(fps_num);
++                    }
++                    if (view.data && view.sample_count > 0) {
++                        audio_tmp.emplace("audio.f32");
++                        audio_tmp->write_bytes(encode_pcm_audio(view, false, 0, view.sample_count));
++                        args.insert(args.end(), {
++                            "-f", "f32le",
++                            "-ar", std::to_string(view.sample_rate),
++                            "-ac", std::to_string(view.channels),
++                            "-i", audio_tmp->path(),
++                        });
++                        audio_idx = next_input++;
++                    }
++                }
++
++                std::optional<TemporaryMediaInput> metadata;
++                if (!options.metadata.empty()) {
++                    metadata.emplace("metadata.txt");
++                    metadata->write(ffmetadata("dgl", options.metadata));
++                    args.insert(args.end(), {"-f", "ffmetadata", "-i", metadata->path(), "-map_metadata", std::to_string(next_input)});
++                    next_input++;
++                }
++
++                args.insert(args.end(), {"-map", "0:v:0"});
++                if (audio_idx >= 0)
++                    args.insert(args.end(), {"-map", std::to_string(audio_idx) + ":a:0"});
++
++                // FFmpeg before 4.4 does not pass the labels from the filter to the encoder.
++                args.insert(args.end(), {"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv"});
++                const std::string vf = ((width % 2) != 0 || (height % 2) != 0)
++                                           ? ("pad=ceil(iw/2)*2:ceil(ih/2)*2," + colors)
++                                           : colors;
++                args.insert(args.end(), {"-c:v", "libx264", "-preset", "superfast", "-crf", crf, "-vf", vf, "-pix_fmt", "yuv420p"});
++                if (audio_idx >= 0)
++                    args.insert(args.end(), {"-c:a", "aac"});
++                args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
++                args.insert(args.end(), {"-f", "mp4"});
++                if (path)
++                    args.insert(args.end(), {"-y", std::filesystem::absolute(*path)});
++                else
++                    args.emplace_back("pipe:1");
++
++                auto converted = run_ffmpeg_raw(args, static_cast<const uint8_t*>(frames.data()), frames.bytes, media_decode_limit);
++                if (!converted.available)
++                    throw UnsupportedMedia("video output format 'mp4' requires FFmpeg");
++                return std::move(converted.bytes);
 +            }
-+            if (!options.metadata.empty()) {
-+                metadata.emplace("metadata.txt");
-+                metadata->write(ffmetadata("dgl", options.metadata));
-+                args.insert(args.end(), {"-f", "ffmetadata", "-i", metadata->path()});
-+                meta_idx = next_input++;
-+            }
-+            args.insert(args.end(), {"-map", "0:v:0"});
-+            if (audio_idx >= 0)
-+                args.insert(args.end(), {"-map", std::to_string(audio_idx) + ":a:0"});
-+            if (meta_idx >= 0)
-+                args.insert(args.end(), {"-map_metadata", std::to_string(meta_idx)});
-+            args.insert(args.end(), {"-c:v", "libx264", "-preset", "superfast", "-crf", crf});
-+            if ((width % 2) != 0 || (height % 2) != 0)
-+                args.insert(args.end(), {"-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"});
-+            args.insert(args.end(), {"-pix_fmt", "yuv420p"});
-+            if (audio_idx >= 0) {
-+                args.insert(args.end(), {"-c:a", "aac"});
-+                if (options.trim_audio)
-+                    args.emplace_back("-shortest");
-+            }
-+            args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
-+            args.insert(args.end(), {"-f", "mp4"});
-+            if (path)
-+                args.insert(args.end(), {"-y", std::filesystem::absolute(*path)});
-+            else
-+                args.emplace_back("pipe:1");
-+            auto converted = run_ffmpeg_raw(args, static_cast<const uint8_t*>(frames.data()), frames.bytes, media_decode_limit);
-+            if (!converted.available)
-+                throw UnsupportedMedia("video output format 'mp4' requires FFmpeg");
-+            return std::move(converted.bytes);
 +        }
 +
-+        auto args = ffmpeg_args();
++        const bool audio = has_audio;
+         auto args        = ffmpeg_args();
          args.insert(args.end(), {"-f", "avi", "-i", "pipe:0"});
--        // The AVI tag name would carry over; pass the source under its own key.
-         std::optional<TemporaryMediaInput> metadata;
-         if (!options.metadata.empty()) {
-             metadata.emplace("metadata.txt");
-@@ -260,9 +326,8 @@ namespace sd::dgl::ops {
+         // The AVI tag name would carry over; pass the source under its own key.
+@@ -260,13 +358,10 @@ namespace sd::dgl::ops {
          args.insert(args.end(), {"-map", "0:v:0"});
          if (audio)
              args.insert(args.end(), {"-map", "0:a:0?"});
 -        const auto crf = std::to_string(40 - options.quality * 22 / 100);
+-        // By default FFmpeg converts RGB with BT.601 and leaves the stream unlabeled, so players guess the colors.
+-        const std::string colors = "scale=out_color_matrix=bt709:out_range=tv,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709";
+         // FFmpeg before 4.4 does not pass the labels from the filter to the encoder.
+         args.insert(args.end(), {"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv"});
          if (format == "mp4") {
--            args.insert(args.end(), {"-c:v", "libx264", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"});
-+            args.insert(args.end(), {"-c:v", "libx264", "-preset", "superfast", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"});
+-            args.insert(args.end(), {"-c:v", "libx264", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2," + colors, "-pix_fmt", "yuv420p"});
++            args.insert(args.end(), {"-c:v", "libx264", "-preset", "superfast", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2," + colors, "-pix_fmt", "yuv420p"});
              if (audio)
                  args.insert(args.end(), {"-c:a", "aac"});
              args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
-@@ -273,8 +338,6 @@ namespace sd::dgl::ops {
+@@ -277,8 +372,6 @@ namespace sd::dgl::ops {
          } else {
              throw UnsupportedMedia("unsupported video output format '" + format + "'");
          }

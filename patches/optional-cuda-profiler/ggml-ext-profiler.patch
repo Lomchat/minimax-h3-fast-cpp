@@ -12,7 +12,7 @@ index 14f684e..e2397bc 100644
  #include <cstring>
  #include <memory>
  #include <mutex>
-@@ -674,30 +677,112 @@ size_t ggml_ext_plan_workspace_size(const ggml_ext_plan * plan) {
+@@ -674,30 +677,109 @@ size_t ggml_ext_plan_workspace_size(const ggml_ext_plan * plan) {
      return size;
  }
  
@@ -112,14 +112,11 @@ index 14f684e..e2397bc 100644
 +        if (tot >= 20.0) {
 +            std::vector<std::pair<std::string, ProfStat>> rows(stats.begin(), stats.end());
 +            std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
-+            fprintf(stderr, "
-+[SD_CUDA_PROFILE] Graph total=%.1f ms (nodes=%d, ext_steps=%zu)
-+", tot, graph->n_nodes, plan->steps.size());
++            fprintf(stderr, "\n[SD_CUDA_PROFILE] Graph total=%.1f ms (nodes=%d, ext_steps=%zu)\n", tot, graph->n_nodes, plan->steps.size());
 +            int shown = 0;
 +            for (const auto & r : rows) {
 +                if (shown++ >= 22) break;
-+                fprintf(stderr, "  %7.1f ms (%4.1f%%) | %4dx | %s
-+", r.second.ms, 100.0 * r.second.ms / tot, r.second.calls, r.first.c_str());
++                fprintf(stderr, "  %7.1f ms (%4.1f%%) | %4dx | %s\n", r.second.ms, 100.0 * r.second.ms / tot, r.second.calls, r.first.c_str());
 +            }
 +            fflush(stderr);
 +        }
